@@ -18,6 +18,7 @@ plus patient_ptr (start of each patient), day_starts + day_ptr (first token of e
 """
 import inspect
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -38,8 +39,15 @@ NULLS = {"nulls_equal": True} if "nulls_equal" in inspect.signature(pl.DataFrame
 
 
 def load_yaml(path):
+    """Read a yaml config. In trajectory_columns.yaml, the environment variable MIMIC_OUT (when set) replaces
+    paths.out, so one output folder per tokenization (D:\\MIMIC\\out_code, D:\\MIMIC\\out_label) can sit side by side."""
     with open(path, "r") as f:
-        return yaml.load(f, Loader=yaml.SafeLoader)
+        cfg = yaml.load(f, Loader=yaml.SafeLoader)
+    out = os.environ.get("MIMIC_OUT")
+    if out and isinstance(cfg, dict) and isinstance(cfg.get("paths"), dict) and "out" in cfg["paths"]:
+        cfg["paths"]["out"] = out
+        print(f"output folder (MIMIC_OUT): {out}", flush=True)
+    return cfg
 
 
 # ---- 1. vocabulary cut-off --------------------------------------------------------------------

@@ -281,6 +281,8 @@ python build_trajectories_lowmem.py --tables labevents    # one table only
 python build_points.py
 ```
 
+**Two tokenizations side by side (`MIMIC_OUT`).** Step 2 writes to `D:\MIMIC\trajectory_out` and is shared. From step 3 on, every script writes to the folder in the environment variable `MIMIC_OUT` when it is set (else to `paths.out` of `trajectory_columns.yaml`): one folder per token key, for example `D:\MIMIC\out_code` and `D:\MIMIC\out_label`. Each folder needs the shared files of step 2, as links (no copy): `mklink /H <folder>\events.parquet D:\MIMIC\trajectory_out\events.parquet`, the same for `episodes.parquet`, and `mklink /J <folder>\events_parts D:\MIMIC\trajectory_out\events_parts`. Set `MIMIC_OUT` again in every new cmd window (`set MIMIC_OUT=D:\MIMIC\out_label`); give BERT and JEPA runs a name with the key (`--run-name D3_min50_label`). If step 2 is run again, make the links again.
+
 **3. Vocabulary and value statistics**
 
 ```

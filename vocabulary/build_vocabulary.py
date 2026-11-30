@@ -59,6 +59,7 @@ Usage (PowerShell):
 """
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -72,7 +73,11 @@ ROOTS = {
     "MIMIC-IV 3.1": Path(r"D:\MIMIC\mimic-iv-3.1"),
     "MIMIC-IV-ED 2.2": Path(r"D:\MIMIC\mimic-iv-ed-2.2"),
 }
-OUT = Path(r"D:\MIMIC\trajectory_out")
+# output folder: MIMIC_OUT when set (one folder per tokenization), else the trajectory folder. The quantile and
+# thinning steps import this OUT, so they follow the same folder. events.parquet must be in it (a hard link works).
+OUT = Path(os.environ.get("MIMIC_OUT", r"D:\MIMIC\trajectory_out"))
+if "MIMIC_OUT" in os.environ:
+    print(f"output folder (MIMIC_OUT): {OUT}", flush=True)
 VOCAB = OUT / "vocabulary"
 TMP_VALUES = VOCAB / "_values_tmp.parquet"
 INFO_NAME = "vocab_info.json"
