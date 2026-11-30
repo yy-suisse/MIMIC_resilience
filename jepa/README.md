@@ -192,6 +192,9 @@ First run (JEPA_D3, step 350): `std_c` 0.25 and `var_term` 0.75, the largest par
 | `lambda_var`, `lambda_cov` | 1.0, 0.04 | anti-collapse terms |
 | `time_features` | 8 | sine/cosine frequencies for Δ and L |
 | `delta_bins` | 7, 30, 180 | gap ranges for the per-gap loss |
+| `dx.sources` | diagnoses_icd, diagnosis | diagnosis codes of the Z2 target (`train_dx_predictor.py`) |
+| `dx.max_pair_tries` | 20 | draws to find an observed window (one with a code) |
+| `dx.none_seed` | 0 | seed of the fixed "no new diagnosis" target |
 
 ## Arguments (`jepa\train_jepa.py`)
 
@@ -366,6 +369,40 @@ q^{(0)} = q_0 + \mathrm{MLP}\big([\,f(\Delta) ;\ f(L_{obs}) ;\ f(\text{age}_T) ;
 
 Other target ideas noted the same day (not decided): drop the time of day from target tokens (y averages days anyway); add `inputevents` to `target_exclude` (dense ICU drug and fluid rates, like the vitals already excluded).
 
+### Diagnosis predictor Z2 on a frozen hist_z run (implemented 2026-11-29)
+
+**Why:** the JEPA target mixes labs, drugs and procedures with the diagnosis codes, and its per-day mean dilutes the diagnosis signal (codes sit on one day per stay). Z2 adds a "diagnosis view" without retraining the encoder: the JEPA run stays as the general trajectory model.
+
+| Part | Status | Role |
+| --- | --- | --- |
+| student encoder of the hist_z run | frozen | reads the context, as in hist_z training |
+| teacher encoder of the same run | frozen | embeds the diagnosis target |
+| Z2 | trained, from scratch | same architecture as the hist_z predictor (`hist_z` settings of the run) |
+
+**Target of a window (T + Δ, T + Δ + L]** (Δ, L drawn as in JEPA; code `dx_data.py`):
+
+- **observed:** the window holds at least one diagnosis code (`dx.sources`: `diagnoses_icd`, `diagnosis`), i.e. a coded admission or ED visit. A window without any code is drawn again (`dx.max_pair_tries`): not seen is not healthy. In MIMIC codes exist only for admissions and ED visits.
+- **incident:** the codes of the window that are the patient's first mention of that concept; codes written again at a later stay (chronic diseases) and `[UNK]` are left out.
+- **y:** incident codes as one short sequence for the teacher (real day and time, segment recent, as JEPA targets), pooled like JEPA: mean per day, then over days, layer norm. Observed window without an incident code → `y_none`, a fixed random vector (layer-normalised, seed `dx.none_seed`).
+
+```math
+y = \begin{cases} \mathrm{LN}\Big(\frac{1}{|D|}\sum_{t\in D} \frac{1}{|I_t|}\sum_{i\in I_t} f_{\xi}(x)_i\Big) & \text{incident codes in the window} \\ y_{none} & \text{observed, no new code} \end{cases}
+\qquad \mathcal{L} = \frac{1}{d}\lVert Z_2(R, H, \Delta, L_{obs}, \text{age}_T) - \mathrm{sg}(y)\rVert^2
+```
+
+- I_t: incident codes of day t; D: days with an incident code; f_ξ: frozen teacher; R, H: frozen student outputs of [gender + recent] and [history]; d = 256; no VICReg terms (the encoder is frozen, nothing can collapse)
+- y_none is fixed, not learned: a learned target would drift towards the mean prediction. Under uncertainty Z2 predicts about p · E[y_dx] + (1 − p) · y_none (p = chance of a new diagnosis), so the direction of ŷ holds which diagnoses and how likely any is.
+
+Example: I10 (hypertension) coded at stays 1, 2 and 3, N18.3 (CKD 3) first at stay 3. Window over stay 2 → y_none; window over stay 3 → y from [N18.3]; window with no stay → drawn again.
+
+**Folds (`--fold`, default 0):** Z2 is trained on the train patients with p % 2 = fold (p = patient index in the split); the other half is never seen by Z2 and is the reference of the resilience score (`reference_fold` in `info.json`, read by `score.py`). So no reference point is embedded by a Z2 that saw its own future. `--fold all` trains on every train patient (then no reference fold).
+
+**Monitoring (TensorBoard, `val/`):** `pred_ratio` (vs always the mean target; chooses best.pt), `pred_loss_new_dx` / `pred_loss_no_new_dx`, `share_new_dx` (windows with an incident code), `std_y`, `std_y_hat`, `rank_y_hat`, `pred_loss_no_history`; `train/pairs_per_context` (fewer than 4 when windows without codes run out of draws).
+
+**Run folder** `D:\MIMIC\jepa_model\<JEPA run>_dx_f<fold>`: `best.pt` / `last.pt` (Z2, optimizer, y_none, step), `config.json`, `tensorboard\`. Maps: `resilience\embed_points.py --dx-run` (`dx_yhat_g0_h365/h180`, `dx_query_g0_h365/h180`).
+
+Checked on synthetic data (300 patients): first mention = a plain loop ([UNK] and other sources left out); every window holds a code and its target = its incident codes; y = direct per-day pooling of the teacher (0 difference), y_none elsewhere; one context alone = in a batch (4e-7); fold 1 draws exactly the odd patients; no-history batches keep the same windows; the encoder is unchanged after training, Z2 changes; overwrite, resume, wrong-fold and non-hist_z guards; maps = Z2 on each context alone (float16 rounding); `score.py` without a reference fold gives exactly the old metrics.
+
 ## Code
 
 | File | Content |
@@ -373,6 +410,8 @@ Other target ideas noted the same day (not decided): drop the time of day from t
 | `jepa\jepa_data.py` | episodes and landmarks, JEPA arrays, sample building (landmark, history, recent window, targets), packing, fixed validation batches |
 | `jepa\jepa_model.py` | `load_bert`, student (`JepaEncoder`), teacher (`make_teacher`, `ema_update`), `Predictor`, `TransformerPredictor`, pooling of c and y (`pool_context`, `pool_context_concat`, `context_tokens`), variant helpers (`make_predictor`, `context_inputs`, `run_predictor`, `map_vector`), anti-collapse terms, effective rank |
 | `jepa\train_jepa.py` | arguments, training loop, evaluation, TensorBoard, checkpoints |
+| `jepa\dx_data.py` | Z2 samples: diagnosis codes and first mentions, observed windows, incident targets, batches by fold |
+| `jepa\train_dx_predictor.py` | Z2 on a frozen hist_z run: loading and freezing, y_none, training loop, evaluation, checkpoints |
 | `config\jepa_config.yaml` | the settings above |
 | `bert\bert_model.py`, `bert\bert_data.py` | the BERT encoder and arrays it starts from (with the two hooks JEPA uses: `forward(b, extra)` and `to_model_rows(..., keep)`) |
 
@@ -406,6 +445,16 @@ python train_jepa.py --init-run D:\MIMIC\bert_model\D3_min50 --variant hist_z   
 python train_jepa.py --init-run D:\MIMIC\bert_model\D1_min50_20261120_xxxx --variant hist_z    # -> JEPA_D1_hist_z
 python train_jepa.py --init-run D:\MIMIC\bert_model\D2_min50 --variant hist_z                  # -> JEPA_D2_hist_z
 ```
+
+**Diagnosis predictor Z2** (on a finished hist_z run; the run itself is not changed)
+
+```
+python train_dx_predictor.py --jepa-run D:\MIMIC\jepa_model\JEPA_D3_hist_z                 # -> JEPA_D3_hist_z_dx_f0
+python train_dx_predictor.py --jepa-run D:\MIMIC\jepa_model\JEPA_D3_hist_z --resume        # continue from last.pt
+python train_dx_predictor.py --jepa-run D:\MIMIC\jepa_model\JEPA_D3_hist_z --max-steps 50000 --resume   # train longer
+```
+
+Defaults: fold 0, 30,000 steps, batch 32, lr 3e-4 (1,000 warm-up, cosine to 10 %), eval every 1,000 steps.
 
 If z_transformer runs out of GPU memory, add `--batch-size 16` (a new run name is then advised, e.g. `--run-name JEPA_D2_z_transformer_b16`).
 

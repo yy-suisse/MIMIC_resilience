@@ -33,6 +33,7 @@ R2 and R3 are independent: the vectors never see a label.
 | JEPA Dk concat hist ŷ | MLP Z on [c, no-history flag, f(Δ), f(L)] | cosine |
 | JEPA Dk Z transformer c | option B: mean of the context tokens (256), as base | cosine |
 | JEPA Dk Z transformer ŷ | cross-attention Z: one query (Δ = 0, L = 365) reads every context token | cosine |
+| JEPA Dk hist Z dx ŷ, dx query | diagnosis predictor Z2 on the frozen hist_z run (`--dx-run`): expected embedding of the new diagnoses of (T, T + H], and Z2's final query; reference = the train half Z2 never saw | cosine |
 | bag of codes | concepts of the JEPA context (history + recent), log counts × idf, SVD 256 | cosine |
 | demographics | age, sex, log(1 + h), standardised | euclidean |
 | random | random vectors (sanity check) | cosine |
@@ -95,6 +96,8 @@ w_i = \frac{1}{m_{p(i)}}, \qquad \pi = \frac{\sum_{i \in \text{train}} w_i\, y_i
 - π: prevalence among train points with a known outcome, each patient counted once
 
 **List**: candidates = top q of r with own status tested abnormal, tested negative or untested; q = 5 % or 10 %.
+
+**Reference fold** (diagnosis maps of Z2, or `--reference-fold` for any map): the reference and π use only the train patients with p % 2 = fold (p = patient index in the split). Z2 was trained on the other half, so no reference point is embedded by a Z2 that saw its future. The train rows of the metrics become `train_ref` (reference half) and `train_fit` (half Z2 was trained on: their gap is the leakage check of Z2); column `reference_fold` (−1 = whole train split). To compare a map with Z2's maps on the same reference: `score.py --embedding JEPA_D3_hist_z --map c --reference-fold 1` → folder `c_ref1`.
 
 ## Evaluation
 
@@ -279,6 +282,7 @@ J(A, B) = \frac{|C_A \cap C_B|}{|C_A \cup C_B|}
 - Vectors = a direct computation one context at a time (difference = float16 rounding); `context_at` leaves training samples unchanged. Same check for the concat hist and Z transformer runs (c and ŷ, max |diff| 1e-4 and 5e-4).
 - Labels: 12 hand-made cases (one per status, boundaries included); every label = a plain-loop recomputation; KDIGO, CKD run, antibiotic runs and ASE on hand cases.
 - Neighbours = brute-force search; r = a direct count; AUROC = scikit-learn; overlap = a brute-force count.
+- Reference fold (2026-11-29): without a fold, metrics, scores and neighbours are identical to the earlier `score.py`; with fold 1 every neighbour is a train point of an odd patient p (never the own patient), neighbours = brute force on that half, π = the patient-weighted rate of that half; Z2 maps = Z2 run on each context alone (float16 rounding).
 
 ## Commands
 
@@ -314,6 +318,16 @@ python embed_points.py --run D:\MIMIC\jepa_model\JEPA_D3_hist_z     # maps c, yh
 python embed_points.py --run D:\MIMIC\jepa_model\JEPA_D2_hist_z
 python score.py --embedding JEPA_D3_hist_z JEPA_D2_hist_z
 python compare_maps.py                     # adds JEPA_Dk vs JEPA_Dk_hist_z and JEPA_Dk_z_transformer vs JEPA_Dk_hist_z
+```
+
+Diagnosis predictor Z2 (after `jepa\train_dx_predictor.py --jepa-run D:\MIMIC\jepa_model\JEPA_D3_hist_z`, see `jepa\README.md`):
+
+```
+python embed_points.py --dx-run D:\MIMIC\jepa_model\JEPA_D3_hist_z_dx_f0     # maps dx_yhat_g0_h365/h180, dx_query_g0_h365/h180
+python score.py --embedding JEPA_D3_hist_z_dx_f0                             # reference = train fold 1 (from info.json)
+python score.py --embedding JEPA_D3_hist_z --map c --reference-fold 1        # c on the same reference -> c_ref1
+python compare_maps.py --pairs JEPA_D3_hist_z/c_ref1:JEPA_D3_hist_z_dx_f0/dx_yhat_g0_h365 JEPA_D3_hist_z/c_ref1:JEPA_D3_hist_z_dx_f0/dx_query_g0_h365
+python compare_maps.py                     # restores the default table (--pairs overwrites compare_maps.csv)
 ```
 
 Options:

@@ -38,3 +38,10 @@ time_features: 8           # sine/cosine frequencies for delta and L in the pred
 z_transformer: {layers: 2, heads: 4, ff_mult: 2}   # Z of --variant z_transformer: cross-attention layers
 hist_z: {layers: 3, heads: 4, ff_mult: 2, max_age_days: 40000}   # Z of --variant hist_z (age at T up to ~110 y)
 delta_bins: [7, 30, 180]   # loss is also logged per gap range: <7, 7-30, 30-180, >=180 days
+
+# ---- diagnosis predictor Z2 on a frozen hist_z run (jepa/train_dx_predictor.py) ----------------
+# target = the incident diagnosis codes of (T + delta, T + delta + L]; context, delta, L as above
+dx:
+  sources: [diagnoses_icd, diagnosis]   # diagnosis codes (hospital and ED); the first mention of a concept = incident
+  max_pair_tries: 20                    # draws to find an observed window (one with at least one code)
+  none_seed: 0                          # seed of the fixed "no new diagnosis" target vector

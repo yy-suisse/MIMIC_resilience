@@ -15,6 +15,13 @@ JEPA maps (--run, a JEPA run folder; the variant is read from the run's config.j
   query_g<g>_h<H>     hist_z only: Z's final query for (g, H), before its output layer: the one vector that
                       combines the recent window, the history and the age at T
 
+Diagnosis maps (--dx-run, a run of jepa/train_dx_predictor.py on a frozen hist_z JEPA run):
+  dx_yhat_g<g>_h<H>   Z2(context, delta = g, L = H): the expected embedding of the NEW diagnoses of (T + g, T + g + H]
+  dx_query_g<g>_h<H>  Z2's final query for (g, H), before its output layer
+                      The frozen JEPA student reads the context exactly as for the maps above; only Z2 differs.
+                      info.json records reference_fold: the half of the train patients Z2 never saw, which
+                      score.py uses as the reference (no reference point is embedded by a Z2 that saw its future).
+
 Ablations, c only (gender + recent window, no history block):
   --run ... --no-history   the JEPA student without its history block (a test-time ablation: trained with it)
   --bert-run ...           the BERT encoder before JEPA (it never saw a history block), mean over the same tokens
@@ -40,6 +47,7 @@ Usage (PowerShell):
   python embed_points.py --run D:\\MIMIC\\jepa_model\\JEPA_D2_concat_hist     # variant A
   python embed_points.py --run D:\\MIMIC\\jepa_model\\JEPA_D2_z_transformer   # variant B
   python embed_points.py --run D:\\MIMIC\\jepa_model\\JEPA_D3_hist_z          # variant hist_z (adds query maps)
+  python embed_points.py --dx-run D:\\MIMIC\\jepa_model\\JEPA_D3_hist_z_dx_f0  # diagnosis maps of Z2
   python embed_points.py --bert-run D:\\MIMIC\\bert_model\\D3_min50             # saved as BERT_D3
   python embed_points.py --baseline bag
   python embed_points.py --baseline demo
@@ -186,6 +194,51 @@ def jepa_maps(args, tcfg, rcfg, pts, device):
     return maps, pl.concat(sizes).sort("point_id"), info
 
 
+# ---- diagnosis maps (Z2 on a frozen hist_z run) -------------------------------------------------------------
+def dx_maps(args, tcfg, rcfg, pts, device):
+    """Z2's y_hat and final query for every prediction setting; the context and its encoding are those of the
+    frozen JEPA run (embed_split with Z2 in place of the run's predictor)."""
+    dx_dir = Path(args.dx_run)
+    dx_cfg = json.loads((dx_dir / "config.json").read_text())
+    student, _, cfg, step = load_jepa(Path(dx_cfg["jepa_run"]), dx_cfg["jepa_checkpoint"], device)
+    jcfg, model, arrays_dir, dim = cfg["jepa"], cfg["model"], Path(cfg["arrays"]), cfg["dim"]
+    z2 = make_predictor(dim, jcfg, "hist_z")
+    ck = torch.load(dx_dir / args.checkpoint, map_location="cpu", weights_only=False)
+    z2.load_state_dict(ck["predictor"])
+    z2 = z2.to(device).eval()
+    print(f"loaded Z2 {dx_dir / args.checkpoint} (step {ck['step']}, best val pred_ratio {ck['best']:.4f})",
+          flush=True)
+    caps = jcfg["models"][model]
+    meta = json.loads((arrays_dir / "meta.json").read_text())
+    settings = {f"dx_yhat_g{s['gap']}_h{s['horizon']}": (s["gap"], s["horizon"]) for s in rcfg["predictions"]}
+    for name, (gap, horizon) in settings.items():
+        if gap > jcfg["delta_days"]["max"] or horizon > jcfg["length_days"]["max"]:
+            raise ValueError(f"{name} is outside the trained range of Z2")
+    maps = {"c": np.zeros((pts.height, dim), np.float32)}          # c of the JEPA run: written, then dropped
+    for k in settings:
+        maps[k] = np.zeros((pts.height, dim), np.float32)
+        maps[k.replace("yhat", "query")] = np.zeros((pts.height, dim), np.float32)
+    sizes = []
+    for s in SPLITS:
+        sub = pts.filter(pl.col("split") == s).sort("p")
+        if sub.height == 0:
+            continue
+        a = JepaArrays(arrays_dir / s, meta, jcfg)
+        print(f"{s}: {sub.height:,} points", flush=True)
+        sizes.append(embed_split(a, sub, meta, jcfg, caps, student, z2, settings, args.batch or rcfg["embed_batch"],
+                                 device, maps, True, "hist_z"))
+    del maps["c"]
+    ref = None if dx_cfg["fold"] == "all" else 1 - int(dx_cfg["fold"])   # the train half Z2 never saw
+    info = {"kind": "dx", "variant": "hist_z", "run": str(dx_dir), "checkpoint": args.checkpoint, "step": ck["step"],
+            "jepa_run": dx_cfg["jepa_run"], "jepa_checkpoint": dx_cfg["jepa_checkpoint"], "jepa_step": step,
+            "model": model, "z2_fold": dx_cfg["fold"], "recent_days": jcfg["recent_days"], "history": True,
+            "maps": {}}
+    for k, (g, h) in settings.items():
+        for name in (k, k.replace("yhat", "query")):
+            info["maps"][name] = {"metric": "cosine", "gap": g, "horizon": h, "reference_fold": ref}
+    return maps, pl.concat(sizes).sort("point_id"), info
+
+
 # ---- BERT maps (before JEPA) ------------------------------------------------------------------------------
 def bert_maps(args, tcfg, rcfg, pts, device):
     """c of the BERT encoder on gender + recent window (no history: BERT never saw a history block)."""
@@ -287,6 +340,8 @@ def main():
     what.add_argument("--run", help="JEPA run folder, e.g. D:\\MIMIC\\jepa_model\\JEPA_D3")
     what.add_argument("--bert-run", help="BERT run folder, e.g. D:\\MIMIC\\bert_model\\D3_min50 (c without history)")
     what.add_argument("--baseline", choices=["bag", "demo", "random"])
+    what.add_argument("--dx-run", help="diagnosis predictor run (train_dx_predictor.py), e.g. "
+                                       "D:\\MIMIC\\jepa_model\\JEPA_D3_hist_z_dx_f0")
     ap.add_argument("--no-history", action="store_true", help="JEPA run: contexts without the history block (c only)")
     ap.add_argument("--checkpoint", default="best.pt", help="best.pt or last.pt of the run")
     ap.add_argument("--name", default=None, help="output folder name (default: run folder name, or the baseline)")
@@ -309,6 +364,9 @@ def main():
     if args.run:
         name = args.name or (Path(args.run).name + ("_nohist" if args.no_history else "") + suffix)
         maps, sizes, info = jepa_maps(args, tcfg, rcfg, pts, torch.device(args.device))
+    elif args.dx_run:
+        name = args.name or (Path(args.dx_run).name + suffix)
+        maps, sizes, info = dx_maps(args, tcfg, rcfg, pts, torch.device(args.device))
     elif args.bert_run:
         bcfg = json.loads((Path(args.bert_run) / "config.json").read_text())
         name = args.name or ("BERT_" + bcfg["args"]["model"] + suffix)

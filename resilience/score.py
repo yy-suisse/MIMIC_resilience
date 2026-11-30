@@ -19,6 +19,12 @@ For each map (c, y_hat_g<g>_h<H>, bag, demo, random):
 A y_hat map is scored only with the labels of its own horizon and gap (it predicts that window).
 Splits: val chooses (map, q), test is reported once, train is the leakage check (train vs test).
 
+Reference fold (maps of the diagnosis predictor Z2, or --reference-fold for any map): the reference is only the
+train patients of one half, p % 2 == fold (p = patient index in the split). Z2 was trained on the other half, so
+no reference point is embedded by a Z2 that saw its future; the prevalence pi uses the same half. The train rows
+of the metrics are then split in two: train_ref (the reference half) and train_fit (the half Z2 was trained on).
+--reference-fold on a map without one (e.g. c) writes to <map>_ref<fold>, to compare maps with the same reference.
+
 Outputs in <out>/resilience/scores/<embedding>/<map>/:
   neighbours.npy      int32 (points x K) point ids, -1 = fewer neighbours found
   scores.parquet      point_id, disease, horizon, r, n_countable
@@ -31,6 +37,8 @@ Usage (PowerShell):
   python score.py --embedding JEPA_D2_concat_hist JEPA_D2_z_transformer     # variants A and B
   python score.py --embedding bag demo random
   python score.py --embedding JEPA_D3 --map c
+  python score.py --embedding JEPA_D3_hist_z_dx_f0              # diagnosis maps (reference = train fold 1)
+  python score.py --embedding JEPA_D3_hist_z --map c --reference-fold 1   # same reference -> c_ref1
   python score.py --collect                          # only rebuild metrics_all.csv
 """
 import argparse
@@ -115,10 +123,19 @@ def one_per_patient(cand, patient, query_rows, k):
     return nb
 
 
-def neighbours(x, pts, metric, k, n_search, device, block=20_000):
-    """K neighbours of every point among the train points of other patients, each other patient once."""
+def reference_mask(pts, ref_fold=None):
+    """Train points, or only those of one half of the train patients (p % 2 == ref_fold)."""
+    ref = (pts["split"] == "train").to_numpy()
+    if ref_fold is not None:
+        ref &= pts["p"].to_numpy() % 2 == ref_fold
+    return ref
+
+
+def neighbours(x, pts, metric, k, n_search, device, block=20_000, ref_fold=None):
+    """K neighbours of every point among the train points of other patients, each other patient once.
+    ref_fold: only the train patients of that half are references."""
     patient = pts["subject_id"].to_numpy()
-    ref_rows = np.nonzero((pts["split"] == "train").to_numpy())[0]
+    ref_rows = np.nonzero(reference_mask(pts, ref_fold))[0]
     t0 = time.time()
     R = Reference(x, ref_rows, metric, device)
     nb = np.full((len(x), k), -1, np.int32)
@@ -229,11 +246,18 @@ def patient_weights(patient):
 
 
 # ---- 4. one map, every disease ---------------------------------------------------------------------------
-def score_map(nb, pts, labels, map_info, rcfg, seed):
-    """Scores and metrics of one map for every (disease, horizon) the map may be scored with."""
+def score_map(nb, pts, labels, map_info, rcfg, seed, ref_fold=None):
+    """Scores and metrics of one map for every (disease, horizon) the map may be scored with.
+    ref_fold: the reference (and pi) is one half of the train patients; train rows become train_ref / train_fit."""
     status_code = {s: 1 for s in COUNTABLE} | {"positive": 2}
     split = pts["split"].to_numpy()
     patient = pts["subject_id"].to_numpy()
+    in_ref = reference_mask(pts, ref_fold)
+    groups = {"val": split == "val", "test": split == "test"}
+    if ref_fold is None:
+        groups["train"] = split == "train"
+    else:
+        groups["train_ref"], groups["train_fit"] = in_ref, (split == "train") & ~in_ref
     rows, metrics = [], []
     for (disease, horizon, gap), lab in labels.group_by(["disease", "horizon", "gap"], maintain_order=True):
         if "horizon" in map_info and (horizon != map_info["horizon"] or gap != map_info["gap"]):
@@ -246,18 +270,19 @@ def score_map(nb, pts, labels, map_info, rcfg, seed):
                                   "r": r, "n_countable": countable.astype(np.int32)}))
         y = lab["y"].to_numpy(allow_copy=True).astype(float)          # 1 / 0 / nan
         known = ~np.isnan(y)
-        # prevalence: train points with a known outcome, each patient counted once
-        ref = known & (split == "train")
+        # prevalence: reference points with a known outcome, each patient counted once
+        ref = known & in_ref
         w_ref = patient_weights(patient[ref])
         prevalence = float((w_ref * (y[ref] == 1)).sum() / w_ref.sum())
-        for sp in ["val", "test", "train"]:
-            ev = known & (split == sp)
+        for sp, in_group in groups.items():
+            ev = known & in_group
             if ev.sum() == 0 or (y[ev] == 1).sum() == 0:
                 continue
             w = patient_weights(patient[ev])
-            n_boot = 0 if sp == "train" else rcfg["n_boot"]            # train = leakage check, no interval needed
+            n_boot = 0 if sp.startswith("train") else rcfg["n_boot"]   # train = leakage check, no interval needed
             g, rk = gate(y[ev], r[ev], w, prevalence, patient[ev], rcfg["top_q"], n_boot, seed)
             row = {"disease": disease, "horizon": horizon, "gap": gap, "split": sp,
+                   "reference_fold": -1 if ref_fold is None else ref_fold,
                    "points": int(ev.sum()), "patients": int(len(np.unique(patient[ev]))),
                    "prevalence": prevalence, **g}
             # list composition per q: candidates among the top q
@@ -290,6 +315,8 @@ def main():
     ap.add_argument("--embedding", nargs="*", default=[], help="folder names in <out>/resilience/embeddings")
     ap.add_argument("--map", nargs="*", default=None, help="only these maps (default: every map of the embedding)")
     ap.add_argument("--collect", action="store_true", help="only rebuild metrics_all.csv")
+    ap.add_argument("--reference-fold", type=int, choices=[0, 1], default=None,
+                    help="reference = train patients with p % 2 == fold only; output in <map>_ref<fold>")
     ap.add_argument("--trajectory-config", default=str(HERE.parent / "bert" / "trajectory_columns.yaml"))
     ap.add_argument("--config", default=str(HERE.parent / "config" / "resilience_config.yaml"))
     ap.add_argument("--seed", type=int, default=0)
@@ -309,13 +336,17 @@ def main():
                 if args.map and name not in args.map:
                     continue
                 t0 = time.time()
-                print(f"{emb} / {name} ({map_info['metric']})", flush=True)
+                # reference half: forced by --reference-fold (own output folder), else the map's own (Z2 maps)
+                ref_fold = args.reference_fold if args.reference_fold is not None else map_info.get("reference_fold")
+                folder = name + (f"_ref{ref_fold}" if args.reference_fold is not None else "")
+                print(f"{emb} / {folder} ({map_info['metric']}"
+                      + (f", reference = train fold {ref_fold}" if ref_fold is not None else "") + ")", flush=True)
                 x = np.load(res_dir / "embeddings" / emb / f"{name}.npy")
-                nb = neighbours(x, pts, map_info["metric"], rcfg["k"], rcfg["search"], device)
-                out = scores_dir / emb / name
+                nb = neighbours(x, pts, map_info["metric"], rcfg["k"], rcfg["search"], device, ref_fold=ref_fold)
+                out = scores_dir / emb / folder
                 out.mkdir(parents=True, exist_ok=True)
                 np.save(out / "neighbours.npy", nb)
-                sc, met = score_map(nb, pts, labels, map_info, rcfg, args.seed)
+                sc, met = score_map(nb, pts, labels, map_info, rcfg, args.seed, ref_fold)
                 sc.write_parquet(out / "scores.parquet")
                 met.write_csv(out / "metrics.csv")
                 with pl.Config(tbl_rows=50, tbl_cols=12):
