@@ -50,8 +50,8 @@ Each step reads the output of the step before it. Paths to code are relative to 
 | 2 | `trajectory\build_trajectories_lowmem.py` | One event per row: age-based time (`days_since_birth`, `time_of_day`), `time_basis`, ICD version, drug name, episodes | `events.parquet`, `episodes.parquet` |
 | 3 | `trajectory\build_points.py` | One point per episode, undated events dropped | `points.parquet`, `events_clean.parquet` |
 | 4 | `vocabulary\build_vocabulary.py` | Tokens = source, ontology_version, label, code; special tokens, Q1–Q10 + unknown, gender, units; median and IQR per concept and unit (all patients) | `vocabulary\vocab.parquet`, `value_stats.parquet` |
-| 5 | `quantiles\build_cutpoints.py` | 9 cut points per concept and unit with at least 100 values, whole cohort | `quantiles\quantile_cutpoints.parquet` |
-| 6 | `quantiles\assign_bins.py` | Bin Q1–Q10 (or unknown) for every numeric event, plus `label`, `ontology_version`, `event_row` | `events_binned.parquet` |
+| 5 | `quantiles\build_cutpoints.py` | Distribution check per concept and unit, whole cohort: rare (< 100 values), constant, boolean, ordinal (≤ 10 values), continuous; 9 cut points for continuous pairs, a mid-rank bin per value for boolean and ordinal pairs | `quantiles\quantile_cutpoints.parquet`, `quantiles\quantile_levels.parquet` |
+| 6 | `quantiles\assign_bins.py` | Bin for every numeric event by the kind of its concept and unit: deciles (middle bin when cut points are equal), mid-rank bin, unknown (rare) or none (constant: concept token only); plus `label`, `ontology_version`, `event_row` | `events_binned.parquet` |
 | 7 | `thinning\thin_events_4h.py` | Keeps the lowest and highest value per patient, 4-hour block and concept-unit pair | `events_thinned_4h.parquet` (624,252,246 events) |
 
 Units are kept as written in MIMIC, with no conversion. Quantile bins and value scaling are computed per concept and unit, so Q8 means the same rank in any unit.
@@ -147,7 +147,7 @@ L = \sum_k w_k \, \frac{\bar\ell_k}{b_k}
 | `unit` (D2, D3) | masked units | cross-entropy | accuracy |
 | `value` (D3) | masked scaled values | Huber (delta 1) | mean absolute error |
 
-Splitting the concept loss in two gives diagnoses and drugs the same share of the concept signal as labs and vitals, whatever their proportion in the data (about 48% of events are numeric after thinning). Bins are deciles per concept and unit, so the concept alone says nothing about the bin: quantile accuracy above 10% comes from the context.
+Splitting the concept loss in two gives diagnoses and drugs the same share of the concept signal as labs and vitals, whatever their proportion in the data (about 48% of events are numeric after thinning). Bins are deciles per concept and unit (mid-rank bins for flags and scores), so the concept alone says little about the bin: quantile accuracy above 10% comes from the context.
 
 ### Model
 

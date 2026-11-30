@@ -1,17 +1,26 @@
 """Step 6: assign each event its quantile bin, Q1 to Q10 or "unknown" (memory-safe version).
 
 Input:  OUT/events.parquet
-        OUT/quantiles/quantile_cutpoints.parquet  (from build_cutpoints.py)
+        OUT/quantiles/quantile_cutpoints.parquet  (from build_cutpoints.py: kind and cut points per token and unit)
+        OUT/quantiles/quantile_levels.parquet     (from build_cutpoints.py: mid-rank bin per value, boolean / ordinal)
 Output: OUT/events_binned.parquet = every original event column, plus
           ontology_version  "ICD-9" / "ICD-10" or null
           label             readable name (lower case)
           event_row         unique row number of the event (used by the thinning step)
-          quantile_bin      "Q1".."Q10" for a numeric value with cut points,
-                            "unknown" for a numeric value without cut points,
-                            null for an event with no numeric value
+          quantile_bin      "Q1".."Q10", "unknown" or null, by the kind of the (token, unit) pair:
+                              continuous  decile from the cut points, middle bin when cut points are equal
+                              boolean, ordinal  mid-rank bin of the value (quantile_levels)
+                              rare        "unknown" (fewer than 100 values)
+                              constant    null: concept token only, like an event with no number
+                            null also for an event with no finite numeric value
 
-Bin rule (cut_1..cut_9 from build_cutpoints.py):
-  Q1 if value <= cut_1; Qk if cut_(k-1) < value <= cut_k; Q10 if value > cut_9.
+Decile rule (continuous), with lt = number of cut points < x and le = number of cut points <= x:
+  bin = 1 + floor((lt + le) / 2)
+  - no equal cut points: the old rule, Q1 if x <= cut_1, Qk if cut_(k-1) < x <= cut_k, Q10 if x > cut_9
+  - x equal to several cut points (cut_1..cut_6 = 0.01): the middle of those bins (Q4), not the lowest (Q1)
+
+The master table (bert/build_bert_master.ipynb) writes the quantile, [VALUE] and unit tokens only when
+quantile_bin is not null, so a constant flag becomes a concept token alone.
 
 Memory plan: the events are processed in N_BUCKETS groups of patients, one group at a time,
 each written to a small temporary file. The files are then joined into one file in a streaming pass.
@@ -33,6 +42,7 @@ import build_vocabulary as bv  # noqa: E402
 CUT_COLS = [f"cut_{k}" for k in range(1, 10)]
 EVENTS = bv.OUT / "events.parquet"
 CUTS = bv.OUT / "quantiles" / "quantile_cutpoints.parquet"
+LEVELS = bv.OUT / "quantiles" / "quantile_levels.parquet"
 OUT_FILE = bv.OUT / "events_binned.parquet"
 PARTS = bv.OUT / "quantiles" / "_binned_parts"
 N_BUCKETS = 64  # raise it if one bucket still runs out of memory
@@ -51,7 +61,12 @@ def key_with_unit(df):
     )
 
 
-def bin_events(events_bucket, labels, cuts):
+def q_token(k):
+    """Bin number (integer expression) -> "Q1".."Q10"."""
+    return pl.concat_str(pl.lit("Q"), k.cast(pl.String))
+
+
+def bin_events(events_bucket, labels, cuts, levels):
     """Add ontology, label, the numeric value and the bin to one bucket of events."""
     ev = (events_bucket
           .with_columns(pl.col("icd_version").fill_null(0).cast(pl.Int64).alias("_ver"))
@@ -65,17 +80,26 @@ def bin_events(events_bucket, labels, cuts):
     label = (pl.when(pl.col("event_type") == "death").then(pl.lit("death"))
              .otherwise(cleaned).fill_null(""))
 
+    x = pl.col("value").cast(pl.Float64, strict=False)
     ev = ev.with_columns(
         ontology.alias("ontology_version"),
         label.alias("label"),
-        pl.col("value").cast(pl.Float64, strict=False).alias("x"),
+        pl.when(x.is_finite()).then(x).alias("x"),          # text, NaN and inf: no number
     )
-    ev = key_with_unit(ev).join(cuts, on="_ku", how="left")
+    ev = (key_with_unit(ev)
+          .join(cuts, on="_ku", how="left")
+          .join(levels, on=["_ku", "x"], how="left"))
 
-    above = pl.sum_horizontal([(pl.col("x") > pl.col(c)).cast(pl.Int64) for c in CUT_COLS])
+    lt = pl.sum_horizontal([(pl.col("x") > pl.col(c)).cast(pl.Int64) for c in CUT_COLS])
+    le = pl.sum_horizontal([(pl.col("x") >= pl.col(c)).cast(pl.Int64) for c in CUT_COLS])
+    decile = 1 + (lt + le) // 2
+    kind = pl.col("kind")
+    has_level = kind.is_in(["boolean", "ordinal"]) & pl.col("level_bin").is_not_null()
     bin_expr = (pl.when(pl.col("x").is_null()).then(pl.lit(None, pl.String))
-                .when(pl.col("cut_1").is_null()).then(pl.lit("unknown"))
-                .otherwise(pl.concat_str(pl.lit("Q"), (above + 1).cast(pl.String))))
+                .when(kind == "constant").then(pl.lit(None, pl.String))           # concept token only
+                .when(kind == "continuous").then(q_token(decile))
+                .when(has_level).then(q_token(pl.col("level_bin")))
+                .otherwise(pl.lit("unknown")))                                    # rare, or no row in the tables
     return ev.with_columns(bin_expr.alias("quantile_bin"))
 
 
@@ -83,7 +107,9 @@ def main():
     PARTS.mkdir(parents=True, exist_ok=True)
 
     labels = bv.dictionary_labels().collect()
-    cuts = key_with_unit(pl.scan_parquet(CUTS)).select("_ku", *CUT_COLS).collect()
+    cuts = key_with_unit(pl.scan_parquet(CUTS)).select("_ku", "kind", *CUT_COLS).collect()
+    levels = (key_with_unit(pl.scan_parquet(LEVELS))
+              .select("_ku", "x", pl.col("bin").cast(pl.Int64).alias("level_bin")).collect())
 
     events = pl.scan_parquet(EVENTS)
     original_cols = events.collect_schema().names()
@@ -92,7 +118,7 @@ def main():
 
     for b in range(N_BUCKETS):
         part = events.filter((pl.col("subject_id").hash(seed=3) % N_BUCKETS) == b)
-        out = (bin_events(part, labels.lazy(), cuts.lazy())
+        out = (bin_events(part, labels.lazy(), cuts.lazy(), levels.lazy())
                .select(final_cols)
                .collect(engine="streaming"))
         out.write_parquet(PARTS / f"b{b:02d}.parquet")
