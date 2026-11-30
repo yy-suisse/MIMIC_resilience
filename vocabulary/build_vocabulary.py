@@ -24,12 +24,26 @@ Token order (token_id):
           code = label = the unit, spaces stripped, case kept; no conversion between units)
   then    every event token seen in the MIMIC events, most frequent first
 
+Token key (--token-key, saved in vocab_info.json so that the quantile steps use the same one):
+  code   (default)  a token is (source, ontology_version, label, code), as in the source data:
+                    two codes with the same name stay two tokens (CAM-ICU inattention 228336 and 229325)
+  label             a token is (source, label): codes with the same name in the same table share one token
+                    (CAM-ICU inattention, one drug name over several NDCs, an ICD-9 and an ICD-10 code with the
+                    same title). ontology_version and code are null in the vocabulary and in the events; the
+                    original values stay in raw_code / raw_ontology_version. Lab labels get their fluid
+                    ("glucose (blood)", "glucose (urine)"): the same lab name exists for several fluids.
+                    label_merges.csv lists every (source, label) that joins several codes.
+  The key columns stay the same four in both modes, so the later steps (thinning, master table, BERT
+  arrays) need no change.
+
 Every token is kept. The cut-off by number of patients is decided later, using the n_patients column.
 Value statistics and quantile cut points are also computed per (concept, unit).
 
 Writes OUT/vocabulary/:
   vocab.parquet         token_id, source, ontology_version, label, code, n_patients
   vocab.csv             same as vocab.parquet, readable in Excel
+  vocab_info.json       the token key used (code or label)
+  label_merges.csv      label key only: source, label, n_codes, codes (no patient data)
   value_stats.parquet   source, ontology_version, label, code, unit, level ("unit" or "token"), n, median, iqr
 
 Memory plan for the value statistics:
@@ -40,8 +54,11 @@ Value statistics are computed on all patients, before ICU thinning. They must be
 
 Usage (PowerShell):
   cd C:\\Users\\yy\\Desktop\\codes_PhD\\jepa_mimic\\vocabulary
-  python build_vocabulary.py
+  python build_vocabulary.py                      # token key = code (as before)
+  python build_vocabulary.py --token-key label    # token key = source + label
 """
+import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -58,6 +75,8 @@ ROOTS = {
 OUT = Path(r"D:\MIMIC\trajectory_out")
 VOCAB = OUT / "vocabulary"
 TMP_VALUES = VOCAB / "_values_tmp.parquet"
+INFO_NAME = "vocab_info.json"
+KEY_MODES = ["code", "label"]
 
 KEY_COLS = ["source", "ontology_version", "label", "code"]
 SPECIALS = ["[PAD]", "[UNK]", "[MASK]", "[SEP]", "[CLS]", "[VALUE]"]
@@ -103,17 +122,27 @@ def add_key(df):
 
 
 # ---- labels ---------------------------------------------------------------------
-def dictionary_labels():
-    """(source, code, version) -> dictionary description. Version is 0 when the code has none."""
-    parts = [
-        read_table(dict_table).select(
+def dictionary_labels(key_mode="code"):
+    """(source, code, version) -> dictionary description. Version is 0 when the code has none.
+
+    key_mode "label": lab labels get their fluid, "glucose (urine)", so that the same lab name measured in
+    different fluids stays apart once the code is no longer part of the token.
+    """
+    parts = []
+    for src, dict_table in ITEM_DICT.items():
+        d = read_table(dict_table)
+        label = pl.col("label")
+        if key_mode == "label" and dict_table == "d_labitems":
+            fluid = pl.col("fluid").str.strip_chars().str.to_lowercase()
+            label = (pl.when(fluid.is_not_null() & (fluid != ""))
+                     .then(pl.concat_str(label, pl.lit(" ("), fluid, pl.lit(")")))
+                     .otherwise(label))
+        parts.append(d.select(
             pl.lit(src).alias("source"),
             pl.col("itemid").cast(pl.String).alias("code"),
             pl.lit(0).cast(pl.Int64).alias("_ver"),
-            pl.col("label").alias("raw_label"),
-        )
-        for src, dict_table in ITEM_DICT.items()
-    ]
+            label.alias("raw_label"),
+        ))
     for sources, dict_table in ((ICD_DX_SOURCES, "d_icd_diagnoses"), (ICD_PROC_SOURCES, "d_icd_procedures")):
         d = read_table(dict_table).select(
             pl.col("icd_code").cast(pl.String).alias("code"),
@@ -124,14 +153,15 @@ def dictionary_labels():
     return pl.concat(parts, how="diagonal_relaxed").unique(["source", "code", "_ver"])
 
 
-def tokenize(events, labels):
-    """Return subject_id, source, ontology_version, label, code, unit, value.
+def token_columns(ev, key_mode="code"):
+    """ontology_version, label and code of each event's token (events already joined with dictionary_labels).
 
     The label is the dictionary description, else the drug name, else the code itself.
+    key_mode "code":  ontology_version and code as in the source.
+    key_mode "label": ontology_version and code set to null, so the token is (source, label).
+    raw_ontology_version and raw_code always keep the source values.
+    Shared by the vocabulary, the cut points and the bins, so the keys always match.
     """
-    ev = (events
-          .with_columns(pl.col("icd_version").fill_null(0).cast(pl.Int64).alias("_ver"))
-          .join(labels, on=["source", "code", "_ver"], how="left"))
     ontology = (pl.when(pl.col("icd_version") == 9).then(pl.lit("ICD-9"))
                 .when(pl.col("icd_version") == 10).then(pl.lit("ICD-10"))
                 .otherwise(pl.lit(None, pl.String)))
@@ -140,8 +170,42 @@ def tokenize(events, labels):
     label = (pl.when(pl.col("event_type") == "death").then(pl.lit("death"))
              .otherwise(cleaned)
              .fill_null(""))
-    return ev.select("subject_id", "source", ontology.alias("ontology_version"),
-                     label.alias("label"), "code", "unit", "value")
+    by_code = key_mode == "code"
+    return ev.with_columns(                    # every expression reads the input columns
+        ontology.alias("raw_ontology_version"),
+        pl.col("code").alias("raw_code"),
+        (ontology if by_code else pl.lit(None, pl.String)).alias("ontology_version"),
+        label.alias("label"),
+        (pl.col("code") if by_code else pl.lit(None, pl.String)).alias("code"),
+    )
+
+
+def tokenize(events, labels, key_mode="code"):
+    """Return subject_id, source, ontology_version, label, code, unit, value, raw_ontology_version, raw_code."""
+    ev = (events
+          .with_columns(pl.col("icd_version").fill_null(0).cast(pl.Int64).alias("_ver"))
+          .join(labels, on=["source", "code", "_ver"], how="left"))
+    return token_columns(ev, key_mode).select(
+        "subject_id", "source", "ontology_version", "label", "code", "unit", "value",
+        "raw_ontology_version", "raw_code")
+
+
+def saved_key_mode():
+    """Token key of the last build_vocabulary.py run; "code" for a vocabulary built before the option."""
+    path = VOCAB / INFO_NAME
+    return json.loads(path.read_text())["token_key"] if path.exists() else "code"
+
+
+def label_merges(tokens):
+    """Label key only: every (source, label) that joins several codes, for a check by eye. No patient data."""
+    raw = (pl.when(pl.col("raw_ontology_version").is_null()).then(pl.col("raw_code"))
+           .otherwise(pl.concat_str("raw_ontology_version", pl.lit(":"), "raw_code")))
+    return (tokens.select("source", "label", raw.alias("raw")).unique()
+            .group_by("source", "label")
+            .agg(pl.len().alias("n_codes"), pl.col("raw").sort().str.join("; ").alias("codes"))
+            .filter(pl.col("n_codes") > 1)
+            .sort(["n_codes", "source", "label"], descending=[True, False, False])
+            .collect(engine="streaming"))
 
 
 def gender_label(col):
@@ -190,14 +254,23 @@ VOCAB_SCHEMA = {"source": pl.String, "ontology_version": pl.String, "label": pl.
                 "code": pl.String, "n_patients": pl.Int64}
 
 
-def main():
+def parse_args():
+    ap = argparse.ArgumentParser(description="Token vocabulary and value statistics.")
+    ap.add_argument("--token-key", choices=KEY_MODES, default="code",
+                    help="code: token = (source, ontology_version, label, code); "
+                         "label: token = (source, label), codes with the same name share one token")
+    return ap.parse_args()
+
+
+def main(key_mode="code"):
     VOCAB.mkdir(parents=True, exist_ok=True)
+    print(f"token key: {key_mode}", flush=True)
 
     # 0) patient-level gender tokens
     patients = read_table("patients").select("subject_id", "gender").collect()
     gender_tokens = (patients.drop_nulls("gender")
                      .group_by("gender").agg(pl.col("subject_id").n_unique().alias("n_patients"))
-                     .sort("n_patients", descending=True)
+                     .sort(["n_patients", "gender"], descending=[True, False])      # ties: fixed order
                      .select(
                          pl.lit("patients").alias("source"),
                          pl.lit(None, pl.String).alias("ontology_version"),
@@ -208,11 +281,12 @@ def main():
 
     # 1) event tokens seen in the events, with the number of patients who have each
     events = pl.scan_parquet(OUT / "events.parquet")
-    tokens = add_key(tokenize(events, dictionary_labels()))
+    tokens = add_key(tokenize(events, dictionary_labels(key_mode), key_mode))
     event_tokens = (tokens.select("subject_id", *KEY_COLS)
                     .unique()
                     .group_by(KEY_COLS).len().rename({"len": "n_patients"})
-                    .sort("n_patients", descending=True)
+                    .sort(["n_patients", *KEY_COLS], descending=[True, False, False, False, False],
+                          nulls_last=True)                                    # ties: fixed order, same ids every run
                     .collect(engine="streaming")
                     .with_columns(pl.col("n_patients").cast(pl.Int64)))
 
@@ -223,7 +297,7 @@ def main():
                    .filter(pl.col("unit").is_not_null() & (pl.col("unit") != ""))
                    .unique()
                    .group_by("unit").len().rename({"len": "n_patients"})
-                   .sort("n_patients", descending=True)
+                   .sort(["n_patients", "unit"], descending=[True, False])
                    .collect(engine="streaming")
                    .select(
                        pl.lit("unit").alias("source"),
@@ -256,6 +330,12 @@ def main():
              .with_row_index("token_id"))
     vocab.write_parquet(VOCAB / "vocab.parquet")
     vocab.write_csv(VOCAB / "vocab.csv")
+    (VOCAB / INFO_NAME).write_text(json.dumps({"token_key": key_mode}, indent=2))
+    if key_mode == "label":
+        merges = label_merges(tokens)
+        merges.write_csv(VOCAB / "label_merges.csv")
+        print(f"label key: {merges.height:,} (source, label) tokens join several codes "
+              f"({merges['n_codes'].sum() if merges.height else 0:,} codes), listed in label_merges.csv")
     print(f"vocabulary size: {vocab.height:,} tokens "
           f"({len(SPECIALS)} special, {len(QUANTILE_BINS)} quantile, "
           f"{gender_tokens.height} gender, {unit_tokens.height} unit, {event_tokens.height:,} event)")
@@ -269,4 +349,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(parse_args().token_key)

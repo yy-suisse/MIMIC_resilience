@@ -4,8 +4,10 @@ Input:  OUT/events.parquet
         OUT/quantiles/quantile_cutpoints.parquet  (from build_cutpoints.py: kind and cut points per token and unit)
         OUT/quantiles/quantile_levels.parquet     (from build_cutpoints.py: mid-rank bin per value, boolean / ordinal)
 Output: OUT/events_binned.parquet = every original event column, plus
-          ontology_version  "ICD-9" / "ICD-10" or null
+          ontology_version  "ICD-9" / "ICD-10" or null (null for every event with the label token key)
           label             readable name (lower case)
+          code              replaced by the token's code (null with the label token key)
+          raw_code          the source code, kept in both modes
           event_row         unique row number of the event (used by the thinning step)
           quantile_bin      "Q1".."Q10", "unknown" or null, by the kind of the (token, unit) pair:
                               continuous  decile from the cut points, middle bin when cut points are equal
@@ -29,6 +31,7 @@ Usage (PowerShell):
   cd C:\\Users\\yy\\Desktop\\codes_PhD\\jepa_mimic\\quantiles
   python assign_bins.py
 """
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -43,6 +46,7 @@ CUT_COLS = [f"cut_{k}" for k in range(1, 10)]
 EVENTS = bv.OUT / "events.parquet"
 CUTS = bv.OUT / "quantiles" / "quantile_cutpoints.parquet"
 LEVELS = bv.OUT / "quantiles" / "quantile_levels.parquet"
+Q_INFO = bv.OUT / "quantiles" / "quantiles_info.json"
 OUT_FILE = bv.OUT / "events_binned.parquet"
 PARTS = bv.OUT / "quantiles" / "_binned_parts"
 N_BUCKETS = 64  # raise it if one bucket still runs out of memory
@@ -66,26 +70,15 @@ def q_token(k):
     return pl.concat_str(pl.lit("Q"), k.cast(pl.String))
 
 
-def bin_events(events_bucket, labels, cuts, levels):
-    """Add ontology, label, the numeric value and the bin to one bucket of events."""
+def bin_events(events_bucket, labels, cuts, levels, key_mode):
+    """Add the token columns (as in the vocabulary), the numeric value and the bin to one bucket of events."""
     ev = (events_bucket
           .with_columns(pl.col("icd_version").fill_null(0).cast(pl.Int64).alias("_ver"))
           .join(labels, on=["source", "code", "_ver"], how="left"))
-
-    ontology = (pl.when(pl.col("icd_version") == 9).then(pl.lit("ICD-9"))
-                .when(pl.col("icd_version") == 10).then(pl.lit("ICD-10"))
-                .otherwise(pl.lit(None, pl.String)))
-    cleaned = (pl.coalesce(pl.col("raw_label"), pl.col("text"), pl.col("code"))
-               .str.to_lowercase().str.strip_chars().str.replace_all(r"\s+", " "))
-    label = (pl.when(pl.col("event_type") == "death").then(pl.lit("death"))
-             .otherwise(cleaned).fill_null(""))
+    ev = bv.token_columns(ev, key_mode)          # ontology_version, label, code, raw_code: same rule as the vocabulary
 
     x = pl.col("value").cast(pl.Float64, strict=False)
-    ev = ev.with_columns(
-        ontology.alias("ontology_version"),
-        label.alias("label"),
-        pl.when(x.is_finite()).then(x).alias("x"),          # text, NaN and inf: no number
-    )
+    ev = ev.with_columns(pl.when(x.is_finite()).then(x).alias("x"))   # text, NaN and inf: no number
     ev = (key_with_unit(ev)
           .join(cuts, on="_ku", how="left")
           .join(levels, on=["_ku", "x"], how="left"))
@@ -106,7 +99,13 @@ def bin_events(events_bucket, labels, cuts, levels):
 def main():
     PARTS.mkdir(parents=True, exist_ok=True)
 
-    labels = bv.dictionary_labels().collect()
+    key_mode = bv.saved_key_mode()
+    q_mode = json.loads(Q_INFO.read_text())["token_key"] if Q_INFO.exists() else "code"
+    if q_mode != key_mode:
+        raise SystemExit(f"the vocabulary uses the {key_mode} token key but the cut points the {q_mode} key: "
+                         "rerun build_cutpoints.py first")
+    print(f"token key: {key_mode}", flush=True)
+    labels = bv.dictionary_labels(key_mode).collect()
     cuts = key_with_unit(pl.scan_parquet(CUTS)).select("_ku", "kind", *CUT_COLS).collect()
     levels = (key_with_unit(pl.scan_parquet(LEVELS))
               .select("_ku", "x", pl.col("bin").cast(pl.Int64).alias("level_bin")).collect())
@@ -114,11 +113,11 @@ def main():
     events = pl.scan_parquet(EVENTS)
     original_cols = events.collect_schema().names()
     events = events.with_row_index("event_row")
-    final_cols = [*original_cols, "ontology_version", "label", "event_row", "quantile_bin"]
+    final_cols = [*original_cols, "ontology_version", "label", "raw_code", "event_row", "quantile_bin"]
 
     for b in range(N_BUCKETS):
         part = events.filter((pl.col("subject_id").hash(seed=3) % N_BUCKETS) == b)
-        out = (bin_events(part, labels.lazy(), cuts.lazy(), levels.lazy())
+        out = (bin_events(part, labels.lazy(), cuts.lazy(), levels.lazy(), key_mode)
                .select(final_cols)
                .collect(engine="streaming"))
         out.write_parquet(PARTS / f"b{b:02d}.parquet")

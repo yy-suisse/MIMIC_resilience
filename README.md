@@ -49,7 +49,7 @@ Each step reads the output of the step before it. Paths to code are relative to 
 | 1 | `config\mimic_columns.csv`, `config\check_headers.py` | Lists every MIMIC column with its type and a use switch; checks the headers against the files | the column inventory |
 | 2 | `trajectory\build_trajectories_lowmem.py` | One event per row: age-based time (`days_since_birth`, `time_of_day`), `time_basis`, ICD version, drug name, episodes | `events.parquet`, `episodes.parquet` |
 | 3 | `trajectory\build_points.py` | One point per episode, undated events dropped | `points.parquet`, `events_clean.parquet` |
-| 4 | `vocabulary\build_vocabulary.py` | Tokens = source, ontology_version, label, code; special tokens, Q1–Q10 + unknown, gender, units; median and IQR per concept and unit (all patients) | `vocabulary\vocab.parquet`, `value_stats.parquet` |
+| 4 | `vocabulary\build_vocabulary.py` | Tokens = source, ontology_version, label, code (`--token-key code`, default) or source + label (`--token-key label`: codes with the same name share one token, lab labels get their fluid); special tokens, Q1–Q10 + unknown, gender, units; median and IQR per concept and unit (all patients) | `vocabulary\vocab.parquet`, `value_stats.parquet`, `vocab_info.json`, `label_merges.csv` (label key) |
 | 5 | `quantiles\build_cutpoints.py` | Distribution check per concept and unit, whole cohort: rare (< 100 values), constant, boolean, ordinal (≤ 10 values), continuous; 9 cut points for continuous pairs, a mid-rank bin per value for boolean and ordinal pairs | `quantiles\quantile_cutpoints.parquet`, `quantiles\quantile_levels.parquet` |
 | 6 | `quantiles\assign_bins.py` | Bin for every numeric event by the kind of its concept and unit: deciles (middle bin when cut points are equal), mid-rank bin, unknown (rare) or none (constant: concept token only); plus `label`, `ontology_version`, `event_row` | `events_binned.parquet` |
 | 7 | `thinning\thin_events_4h.py` | Keeps the lowest and highest value per patient, 4-hour block and concept-unit pair | `events_thinned_4h.parquet` (624,252,246 events) |
@@ -285,7 +285,7 @@ python build_points.py
 
 ```
 cd ..\vocabulary
-python build_vocabulary.py        # close vocab.csv in Excel first
+python build_vocabulary.py --token-key label   # or code (default); close vocab.csv in Excel first
 ```
 
 **4. Cut points and bins**

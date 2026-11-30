@@ -1,7 +1,7 @@
 """Step 5: distribution check and quantile bins for every numeric (token, unit) pair, from the whole cohort.
 
-Uses the same tokens as the vocabulary (imported from vocabulary/build_vocabulary.py), so the
-keys match vocab.parquet exactly.
+Uses the same tokens as the vocabulary (imported from vocabulary/build_vocabulary.py), with the token key
+saved by build_vocabulary.py (code or label, vocab_info.json), so the keys match vocab.parquet exactly.
 
 Rules:
   - all numeric events (labs, vitals, chart values, ICU inputs and outputs), not only labs
@@ -35,11 +35,13 @@ Outputs, OUT/quantiles/ (aggregates per token and unit, no patient-level data):
                                         kind, cut_1 ... cut_9 (cut points only for continuous pairs)
   quantile_levels.parquet and .csv      one row per value of a boolean or ordinal pair:
                                         source, ontology_version, label, code, unit, x, n_x, share, bin
+  quantiles_info.json                   the token key used; assign_bins.py refuses a different one
 
 Usage (PowerShell):
   cd C:\\Users\\yy\\Desktop\\codes_PhD\\jepa_mimic\\quantiles
   python build_cutpoints.py
 """
+import json
 import sys
 from pathlib import Path
 
@@ -51,6 +53,7 @@ import build_vocabulary as bv  # noqa: E402
 
 OUT_Q = bv.OUT / "quantiles"
 TMP = OUT_Q / "_numeric_tmp.parquet"
+INFO = OUT_Q / "quantiles_info.json"
 MIN_VALUES_UNIT = 100
 MAX_LEVELS = 10                      # more distinct values -> continuous; the 11-30 list is printed for a check
 CUTS = [k / 10 for k in range(1, 10)]
@@ -59,9 +62,10 @@ KU = bv.KEY_COLS + ["unit"]          # token key + unit
 LEVEL_KINDS = ["boolean", "ordinal"]
 
 
-def write_numeric():
+def write_numeric(key_mode):
     """One streaming pass: finite numeric values as Float64 with their keys, to a temporary file."""
-    tokens = bv.add_key(bv.tokenize(pl.scan_parquet(bv.OUT / "events.parquet"), bv.dictionary_labels()))
+    tokens = bv.add_key(bv.tokenize(pl.scan_parquet(bv.OUT / "events.parquet"),
+                                    bv.dictionary_labels(key_mode), key_mode))
     (tokens.filter(pl.col("value").is_not_null())
      .select("_key", *bv.KEY_COLS, "unit",
              pl.col("value").cast(pl.Float64, strict=False).alias("x"))
@@ -144,12 +148,15 @@ def report(stats):
 
 def main():
     OUT_Q.mkdir(parents=True, exist_ok=True)
-    write_numeric()
+    key_mode = bv.saved_key_mode()
+    print(f"token key (from the vocabulary): {key_mode}", flush=True)
+    write_numeric(key_mode)
     stats, levels = distribution()
     stats.write_parquet(OUT_Q / "quantile_cutpoints.parquet")
     stats.write_csv(OUT_Q / "quantile_cutpoints.csv")
     levels.write_parquet(OUT_Q / "quantile_levels.parquet")
     levels.write_csv(OUT_Q / "quantile_levels.csv")
+    INFO.write_text(json.dumps({"token_key": key_mode}, indent=2))
     TMP.unlink(missing_ok=True)
     report(stats)
     print(f"written: {stats.height:,} (token, unit) pairs, {levels.height:,} levels of boolean / ordinal pairs")
