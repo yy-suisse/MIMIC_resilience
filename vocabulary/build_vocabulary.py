@@ -56,6 +56,13 @@ Usage (PowerShell):
   cd C:\\Users\\yy\\Desktop\\codes_PhD\\jepa_mimic\\vocabulary
   python build_vocabulary.py                      # token key = code (as before)
   python build_vocabulary.py --token-key label    # token key = source + label
+  python build_vocabulary.py --token-key label --buckets 16   # less memory, more passes over the events
+
+Memory plan for the patient counts (--buckets N, default 8):
+  each token is replaced by a 64-bit hash of its key (8 bytes instead of four text columns);
+  the patients are split into N groups by subject_id hash, so a patient is in exactly one group;
+  per group: unique (patient, token hash) pairs -> patients per token hash; the counts of the groups are summed.
+  The token columns are taken back from the hash once at the end, with a check that no two tokens share a hash.
 """
 import argparse
 import json
@@ -176,12 +183,16 @@ def token_columns(ev, key_mode="code"):
              .otherwise(cleaned)
              .fill_null(""))
     by_code = key_mode == "code"
+    # label key: the empty columns are made row by row (a regex that never matches), not as a constant
+    # pl.lit(None): constant all-null key columns made the streaming engine crash on large data (Windows).
+    no_code = pl.col("code").str.extract(r"(\x00)")
+    no_ontology = ontology.str.extract(r"(\x00)")
     return ev.with_columns(                    # every expression reads the input columns
         ontology.alias("raw_ontology_version"),
         pl.col("code").alias("raw_code"),
-        (ontology if by_code else pl.lit(None, pl.String)).alias("ontology_version"),
+        (ontology if by_code else no_ontology).alias("ontology_version"),
         label.alias("label"),
-        (pl.col("code") if by_code else pl.lit(None, pl.String)).alias("code"),
+        (pl.col("code") if by_code else no_code).alias("code"),
     )
 
 
@@ -193,6 +204,37 @@ def tokenize(events, labels, key_mode="code"):
     return token_columns(ev, key_mode).select(
         "subject_id", "source", "ontology_version", "label", "code", "unit", "value",
         "raw_ontology_version", "raw_code")
+
+
+def patients_per_token(events, labels, key_mode, n_buckets):
+    """Number of patients per event token: source, ontology_version, label, code, n_patients.
+
+    One pass over the events per patient bucket. A patient is in one bucket only, so the counts add up.
+    """
+    parts, keys = [], []
+    for b in range(n_buckets):
+        ev = events if n_buckets == 1 else events.filter((pl.col("subject_id").hash(seed=3) % n_buckets) == b)
+        tok = add_key(tokenize(ev, labels, key_mode)).with_columns(pl.col("_key").hash(seed=11).alias("_h"))
+        counts, names = pl.collect_all([
+            tok.select("subject_id", "_h").unique().group_by("_h").len(),          # patients per token hash
+            tok.group_by("_h").agg(*[pl.col(c).first() for c in KEY_COLS],         # the token behind each hash
+                                   pl.col("_key").min().alias("_kmin"), pl.col("_key").max().alias("_kmax")),
+        ], engine="streaming")
+        parts.append(counts)
+        keys.append(names)
+        print(f"  patient counts: bucket {b + 1}/{n_buckets} done ({counts.height:,} tokens)", flush=True)
+
+    counts = pl.concat(parts).group_by("_h").agg(pl.col("len").sum().alias("n_patients"))
+    names = (pl.concat(keys).group_by("_h")
+             .agg(*[pl.col(c).first() for c in KEY_COLS],
+                  pl.col("_kmin").min(), pl.col("_kmax").max()))
+    clash = names.filter(pl.col("_kmin") != pl.col("_kmax"))
+    if clash.height:
+        raise SystemExit(f"{clash.height} token hashes are shared by two tokens: change seed=11 in patients_per_token")
+    return (counts.join(names, on="_h", how="inner")
+            .select(*KEY_COLS, pl.col("n_patients").cast(pl.Int64))
+            .sort(["n_patients", *KEY_COLS], descending=[True, False, False, False, False],
+                  nulls_last=True))                                    # ties: fixed order, same ids every run
 
 
 def saved_key_mode():
@@ -264,12 +306,14 @@ def parse_args():
     ap.add_argument("--token-key", choices=KEY_MODES, default="code",
                     help="code: token = (source, ontology_version, label, code); "
                          "label: token = (source, label), codes with the same name share one token")
+    ap.add_argument("--buckets", type=int, default=8,
+                    help="patient groups for the patient counts (more = less memory, more passes); default 8")
     return ap.parse_args()
 
 
-def main(key_mode="code"):
+def main(key_mode="code", n_buckets=8):
     VOCAB.mkdir(parents=True, exist_ok=True)
-    print(f"token key: {key_mode}", flush=True)
+    print(f"token key: {key_mode}, patient buckets: {n_buckets}", flush=True)
 
     # 0) patient-level gender tokens
     patients = read_table("patients").select("subject_id", "gender").collect()
@@ -286,14 +330,10 @@ def main(key_mode="code"):
 
     # 1) event tokens seen in the events, with the number of patients who have each
     events = pl.scan_parquet(OUT / "events.parquet")
-    tokens = add_key(tokenize(events, dictionary_labels(key_mode), key_mode))
-    event_tokens = (tokens.select("subject_id", *KEY_COLS)
-                    .unique()
-                    .group_by(KEY_COLS).len().rename({"len": "n_patients"})
-                    .sort(["n_patients", *KEY_COLS], descending=[True, False, False, False, False],
-                          nulls_last=True)                                    # ties: fixed order, same ids every run
-                    .collect(engine="streaming")
-                    .with_columns(pl.col("n_patients").cast(pl.Int64)))
+    labels = dictionary_labels(key_mode)
+    event_tokens = patients_per_token(events, labels, key_mode, n_buckets)
+    print(f"  event tokens: {event_tokens.height:,}", flush=True)
+    tokens = add_key(tokenize(events, labels, key_mode))
 
     # 1b) unit tokens: units of numeric events, as written in the data
     unit_tokens = (tokens
@@ -311,6 +351,7 @@ def main(key_mode="code"):
                        pl.col("unit").alias("code"),
                        pl.col("n_patients").cast(pl.Int64),
                    ))
+    print(f"  unit tokens: {unit_tokens.height:,}", flush=True)
 
     # 2) assemble: specials, quantile bins, gender, units, events
     special_tokens = pl.DataFrame({
@@ -354,4 +395,5 @@ def main(key_mode="code"):
 
 
 if __name__ == "__main__":
-    main(parse_args().token_key)
+    args = parse_args()
+    main(args.token_key, args.buckets)
