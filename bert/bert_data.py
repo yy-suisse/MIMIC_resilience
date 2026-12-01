@@ -27,6 +27,16 @@ import polars as pl
 import torch
 import yaml
 
+# ---- overview with a tiny example ----------------------------------------------------------------
+# Patient A (female, heart rate 92 bpm, bin Q7) and patient B (male, one diagnosis), D3:
+#   position     0       1           2    3        4    5     6
+#   tokens       female  heart rate  Q7   [VALUE]  bpm  male  N17.9
+#   value        NaN     NaN         NaN  0.4      NaN  NaN   NaN     (scaled number on [VALUE] only)
+#   ttype        0       1           2    3        4    0     1       (role of the token in its event)
+#   piece        0       1           1    1        1    0     1       (event number; 0 = gender)
+#   kind         0       3           3    3        3    0     1       (kind of the event, same for its tokens)
+#   patient_ptr = [0, 5, 7]: patient p = positions patient_ptr[p] .. patient_ptr[p+1] - 1 in every array.
+# Each column is its own 1D .npy file of the same length (one entry per token), memory-mapped at training.
 KEY = ["source", "ontology_version", "label", "code"]
 TYPE_IDS = {"gender": 0, "code": 1, "quantile": 2, "value": 3, "unit": 4}
 FIELDS = {"tokens": np.int32, "source": np.int16, "age": np.int32, "sec": np.int32,
@@ -51,6 +61,8 @@ def load_yaml(path):
 
 
 # ---- 1. vocabulary cut-off --------------------------------------------------------------------
+# Example: token kept? [yes, no, yes, yes] -> cum_sum - 1 = [0, 0, 1, 2] -> model ids [0, unk, 1, 2].
+# The kept tokens get consecutive ids 0..V-1 (V = model vocabulary size); the dropped ones share the [UNK] id.
 def make_remap(vocab, min_patients):
     """Kept tokens renumbered without gaps; the others -> [UNK]. Special tokens keep their ids."""
     always = pl.col("source").is_in(["special", "quantile", "patients", "unit"])  # patients = gender, death
@@ -58,11 +70,13 @@ def make_remap(vocab, min_patients):
              .select(pl.col("token_id").cast(pl.Int64),
                      (always | (pl.col("n_patients") >= min_patients)).fill_null(False).alias("kept"))
              .with_columns(model_id=pl.col("kept").cast(pl.Int64).cum_sum() - 1))
+    # [UNK] is a special token, so it is always kept: look up its new (model) id
     unk_full = vocab.filter((pl.col("source") == "special") & (pl.col("label") == "[UNK]"))["token_id"].item()
     unk_model = remap.filter(pl.col("token_id") == unk_full)["model_id"].item()
     return remap.with_columns(model_id=pl.when(pl.col("kept")).then(pl.col("model_id")).otherwise(unk_model))
 
 
+# The ids the masker and the losses need: which model ids are [MASK], Q1..Q10, units, concepts.
 def model_token_ids(vocab, remap):
     """Model ids of the special tokens, the quantile bins, the units and the concepts."""
     v = vocab.with_columns(pl.col("token_id").cast(pl.Int64)).join(remap, on="token_id")
@@ -70,6 +84,7 @@ def model_token_ids(vocab, remap):
     special = dict(kept.filter(pl.col("source") == "special").select("label", "model_id").iter_rows())
     q = dict(kept.filter(pl.col("source") == "quantile").select("label", "model_id").iter_rows())
     is_gender = (pl.col("source") == "patients") & pl.col("label").is_in(["female", "male"])
+    # concepts = every kept event token (diagnoses, drugs, labs, ...): pool for a random concept replacement
     concepts = kept.filter(~pl.col("source").is_in(["special", "quantile", "unit"]) & ~is_gender)
     return {
         "vocab_size": int(kept.height),
@@ -83,6 +98,8 @@ def model_token_ids(vocab, remap):
 
 
 # ---- 2. master table -> arrays ----------------------------------------------------------------
+# value_stats is keyed by the four token columns; the master by token_id. This joins the two once, so that
+# the scaling in to_model_rows is a join on (concept_full, unit), then on concept_full when the unit has no stats.
 def value_scaling_tables(vocab, value_stats):
     """Median and IQR per (concept, unit) and per concept, keyed by the full token id of the concept."""
     as_text = [pl.col(c).cast(pl.String) for c in KEY]          # an all-empty column would otherwise have type Null
@@ -102,22 +119,30 @@ def to_model_rows(master, model_types, remap, sources, per_unit, per_concept, un
 
     keep: extra master columns to carry through unchanged (JEPA keeps episode_id).
     """
+    # An event = all rows with the same (subject_id, piece): concept, then quantile, [VALUE] and unit if numeric.
+    # ".over(by_piece)" computes one value per event and copies it to every row of that event.
     by_piece = ["subject_id", "piece"]
     is_q = pl.col("type") == "quantile"
     df = master.with_columns(
         # full id of the event's concept, used to scale its value
+        # concept_full: token id of the event's concept row, copied to its quantile / [VALUE] / unit rows,
+        # so the [VALUE] row knows which median and IQR to use. Example: creatinine's [VALUE] -> creatinine's id.
         concept_full=pl.col("token_id").filter(pl.col("type") == "code").first().over(by_piece),
         # kind of event: 0 gender, 1 no number, 2 numeric with an "unknown" bin, 3 numeric
         kind=pl.when(pl.col("type") == "gender").then(0)
                .when((is_q & (pl.col("token_id") == unknown_full)).any().over(by_piece)).then(2)
                .when(is_q.any().over(by_piece)).then(3)
                .otherwise(1).cast(pl.Int8),
+    # kind is computed BEFORE the type filter: in D1 the quantile rows are dropped, but a creatinine event keeps
+    # kind 3, so the masker still knows it was a measurement (it then masks its concept only, having no bin).
     ).filter(pl.col("type").is_in(model_types))
 
     # scaled value: per (concept, unit), else per concept; IQR 0 -> 1
     df = (df.join(per_unit, on=["concept_full", "unit"], how="left", **NULLS)
             .join(per_concept, on="concept_full", how="left")
             .sort(["subject_id", "pos"]))                                  # joins do not keep the order
+    # scaled = (x - median) / IQR, clipped to [-clip, clip]; median and IQR per (concept, unit), else per concept,
+    # else 0 and 1. Example: creatinine 1.8 mg/dL, median 1.0, IQR 0.8 -> (1.8 - 1.0) / 0.8 = 1.0
     median = pl.coalesce("med_u", "med_t", pl.lit(0.0))
     iqr = (pl.when(pl.col("iqr_u") > 0).then(pl.col("iqr_u"))
              .when(pl.col("iqr_t") > 0).then(pl.col("iqr_t"))
@@ -125,10 +150,14 @@ def to_model_rows(master, model_types, remap, sources, per_unit, per_concept, un
     scaled = ((pl.col("value") - median) / iqr).clip(-clip, clip)
 
     # first token of each day with data: a new event (piece) on a new age_days
+    # day_start = True on the first token of the first event of each new age_days (gender excluded).
+    # shift(1) looks at the previous row of the same patient; ne_missing counts "no previous row" as different.
+    # Example, piece [0, 1, 1, 2, 3], age_days [null, 900, 900, 900, 901] -> day_start [F, T, F, F, T]
     new_piece = pl.col("piece").ne_missing(pl.col("piece").shift(1).over("subject_id"))
     new_day = pl.col("age_days").ne_missing(pl.col("age_days").shift(1).over("subject_id"))
     return df.select(
         "subject_id", "split",
+        # full vocabulary id -> model id (rare tokens -> [UNK]); source name -> 1..S (0 is kept for padding)
         pl.col("token_id").replace_strict(remap["token_id"], remap["model_id"]).cast(pl.Int32).alias("tokens"),
         pl.col("source").replace_strict(sources, list(range(1, len(sources) + 1)), default=0)
           .cast(pl.Int16).alias("source"),
@@ -160,6 +189,9 @@ def prepare_arrays(traj_cfg, model, min_patients, arrays_dir):
     per_unit, per_concept = value_scaling_tables(vocab, pl.read_parquet(out / "vocabulary" / "value_stats.parquet"))
     clip = 5.0
 
+    # Two passes, so that a whole split never sits in RAM:
+    #   pass 1: each master bucket file -> one chunk folder per split, one small .npy per field;
+    #   pass 2: per split and field, one memory-mapped .npy of the total length, filled chunk after chunk.
     tmp = arrays_dir / "_chunks"
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
@@ -176,12 +208,15 @@ def prepare_arrays(traj_cfg, model, min_patients, arrays_dir):
             d.mkdir(parents=True)
             for name, dtype in FIELDS.items():
                 np.save(d / f"{name}.npy", sub[name].to_numpy().astype(dtype))
+            # per patient of this chunk, in the order of the rows: number of tokens and of day starts.
+            # maintain_order=True is essential: patient_ptr is built from these lengths, in this order.
             per_patient = sub.group_by("subject_id", maintain_order=True).agg(
                 pl.len().alias("n"), pl.col("day_start").sum().alias("n_days"))
             np.save(d / "subjects.npy", per_patient["subject_id"].to_numpy().astype(np.int64))
             np.save(d / "lengths.npy", per_patient["n"].to_numpy().astype(np.int64))
             np.save(d / "n_days.npy", per_patient["n_days"].to_numpy().astype(np.int64))
             np.save(d / "day_local.npy", np.flatnonzero(sub["day_start"].to_numpy()).astype(np.int64))
+            # positions of the day starts, counted inside this chunk (pass 2 adds the chunk's offset)
             chunks[s].append((d, sub.height))
         print(f"arrays: bucket file {i + 1}/{len(files)} done", flush=True)
 
@@ -192,6 +227,7 @@ def prepare_arrays(traj_cfg, model, min_patients, arrays_dir):
         d_out.mkdir(parents=True, exist_ok=True)
         total = sum(n for _, n in chunks[s])
         for name, dtype in FIELDS.items():
+            # an .npy file of the final size on disk; writing a slice writes only those bytes
             mm = np.lib.format.open_memmap(d_out / f"{name}.npy", mode="w+", dtype=dtype, shape=(total,))
             at = 0
             for d, n in chunks[s]:
@@ -204,9 +240,12 @@ def prepare_arrays(traj_cfg, model, min_patients, arrays_dir):
             lengths.append(np.load(d / "lengths.npy"))
             subjects.append(np.load(d / "subjects.npy"))
             n_days.append(np.load(d / "n_days.npy"))
+            # offset = tokens in the chunks before this one: chunk-local position -> position in the split
             day_starts.append(np.load(d / "day_local.npy") + offset)
             offset += n
         lengths = np.concatenate(lengths) if lengths else np.zeros(0, np.int64)
+        # lengths [5, 2] -> patient_ptr [0, 5, 7]; n_days [1, 1] -> day_ptr [0, 1, 2]:
+        # the day starts of patient p are day_starts[day_ptr[p] : day_ptr[p+1]]
         np.save(d_out / "patient_ptr.npy", np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64))
         np.save(d_out / "subjects.npy", np.concatenate(subjects) if subjects else np.zeros(0, np.int64))
         np.save(d_out / "day_ptr.npy", np.concatenate([[0], np.cumsum(np.concatenate(n_days) if n_days else [])])
@@ -229,6 +268,7 @@ class SplitArrays:
 
     def __init__(self, folder):
         folder = Path(folder)
+        # mmap_mode="r": nothing is read now; a slice f["tokens"][a:b] reads only those bytes from disk
         self.f = {name: np.load(folder / f"{name}.npy", mmap_mode="r") for name in FIELDS}
         self.patient_ptr = np.load(folder / "patient_ptr.npy")
         self.day_ptr = np.load(folder / "day_ptr.npy")
@@ -242,6 +282,9 @@ class SplitArrays:
         at random (every day counts the same) and never cuts an event in half.
         """
         s, e = self.patient_ptr[p], self.patient_ptr[p + 1]
+        # Example, cap 1000, patient with 3,000 tokens: draw one of its day starts d (each day equally likely),
+        # take the gender token s plus tokens d .. d+998; if the last kept token is in the middle of an event,
+        # move the end back to that event's first token: the cut event is left out, never kept in half.
         if e - s <= cap:
             return np.arange(s, e)
         days = self.day_starts[self.day_ptr[p]:self.day_ptr[p + 1]]
@@ -253,6 +296,8 @@ class SplitArrays:
         return np.concatenate([[s], np.arange(d, end)])
 
 
+# Example, eps 0.1: true bin Q5 -> 0.1 on Q4, 0.8 on Q5, 0.1 on Q6;
+# true bin Q1 (no Q0) -> 0.8 and 0.1, divided by 0.9 -> 0.889 on Q1, 0.111 on Q2.
 def soft_label_matrix(eps):
     """Row q = target distribution for true bin q: 1 - 2 eps on q, eps on each neighbour (renormalised at the edges)."""
     m = np.zeros((10, 10), np.float32)
@@ -291,8 +336,12 @@ class Masker:
                "tgt_q": np.full(L, -100, np.int64), "tgt_unit": np.full(L, -100, np.int64),
                "tgt_value": np.full(L, np.nan, np.float32)}
         value_on = (ttype == 3) & ~np.isnan(seg["value"])
+        # targets: -100 = no target at this position (ignored by cross-entropy), NaN = no value target
+        # value_on: positions whose number the model can see; set to False where the [VALUE] gets masked
         pool = value[value_on]                                   # scaled values for the random replacement
 
+        # Example, piece [0, 1, 1, 1, 1, 2] -> starts [0, 1, 5], ends [1, 5, 6]:
+        # event j = tokens starts[j] .. ends[j] - 1
         starts = np.flatnonzero(np.r_[True, piece[1:] != piece[:-1]])   # first token of each event
         ends = np.r_[starts[1:], L]
         is_event = kind[starts] != 0                                    # the gender is never masked
@@ -302,6 +351,9 @@ class Masker:
         if n > 0:
             chosen = np.zeros(n, bool)
             n_sel = max(1, int(round(self.rate * n)))
+            # mask about mask_rate of the events, in spans: a span of geometric length
+            # (mean span_mean, at most span_max) starts at a random event; spans may overlap;
+            # stop once enough events are chosen
             while chosen.sum() < n_sel:                                 # spans of consecutive events
                 length = min(int(rng.geometric(1 / self.span_mean)), self.span_max)
                 a = int(rng.integers(n))
@@ -316,9 +368,11 @@ class Masker:
 
     def _mask_event(self, a, b, orig, tokens, value, value_on, pool, ttype, kind, out, rng):
         tt = ttype[a:b]
+        # positions of the parts inside the event [a, b): concept (ttype 1), quantile (2), [VALUE] (3), unit (4)
         cpos = a + int(np.flatnonzero(tt == 1)[0])
         qpos, vpos, upos = (a + np.flatnonzero(tt == t) for t in (2, 3, 4))
         k = int(kind[a])
+        # k == 3 but no quantile row = D1 (bins dropped): falls to the else branch, concept only
         if k == 3 and len(qpos):          # numeric event: each part masked with part_prob, at least one
             avail = ["concept", "magnitude"] + (["unit"] if len(upos) else [])
             while True:
@@ -331,6 +385,7 @@ class Masker:
 
         for part in parts:
             r = rng.random()              # < p_mask: [MASK]; < p_mask + p_rand: random same type; else kept
+            # the target is always the original token, whatever replaces it (BERT 80 / 10 / 10 rule)
             if part == "concept":
                 out["tgt_concept"][cpos] = orig[cpos]
                 out["tgt_cpart"][cpos] = 2 if k >= 2 else 1          # 2 = concept_measure, 1 = concept_event
@@ -384,6 +439,9 @@ class PackedBatches(torch.utils.data.IterableDataset):
         while self.epochs is None or epoch < self.epochs:
             order = rng.permutation(arrays.n_patients) if self.shuffle else np.arange(arrays.n_patients)
             rows, row, used = [], [], 0
+            # Packing: segments are put one after another in a row of row_len positions; when the next
+            # segment does not fit, the row is closed and a new one starts.
+            # Example, row_len 1024, segments 600, 300, 500 -> rows [600, 300], [500].
             for p in order[wid::nw]:                   # each worker takes its share of the patients
                 idx = arrays.segment(int(p), self.cap, rng)
                 if used + len(idx) > self.row_len:
@@ -420,6 +478,8 @@ class PackedBatches(torch.utils.data.IterableDataset):
                 t["ids"][b, sl], t["src"][b, sl] = m["tokens"], seg["source"]
                 t["age"][b, sl], t["sec"][b, sl] = seg["age"], seg["sec"]
                 t["value"][b, sl], t["value_on"][b, sl] = m["value"], m["value_on"]
+                # seg = 1, 2, 3, ... for the patients of this row (0 = padding): attention stays inside one seg.
+                # pos restarts at 0 for each patient: it is the RoPE position, not the master's pos column.
                 t["seg"][b, sl], t["pos"][b, sl] = k, np.arange(len(idx))
                 for name in ("tgt_concept", "tgt_cpart", "tgt_q", "tgt_unit", "tgt_value"):
                     t[name][b, sl] = m[name]
