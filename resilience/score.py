@@ -19,6 +19,12 @@ For each map (c, y_hat_g<g>_h<H>, bag, demo, random):
 A y_hat map is scored only with the labels of its own horizon and gap (it predicts that window).
 Splits: val chooses (map, q), test is reported once, train is the leakage check (train vs test).
 
+Centring (--center, 2026-12-03): every point of the map minus mu, the mean of the reference (train) points,
+before the search. Mean-pooled vectors share a common direction mu; centring removes it so the cosine compares
+what differs between patients. Output in <map>_ctr (after _ref<fold> if any): the uncentred results stay.
+Only cosine maps are centred: a shift changes no euclidean distance (the demo map is written unchanged to
+demo_ctr, so the tables are complete).
+
 Reference fold (maps of the diagnosis predictor Z2, or --reference-fold for any map): the reference is only the
 train patients of one half, p % 2 == fold (p = patient index in the split). Z2 was trained on the other half, so
 no reference point is embedded by a Z2 that saw its future; the prevalence pi uses the same half. The train rows
@@ -39,6 +45,7 @@ Usage (PowerShell):
   python score.py --embedding JEPA_D3 --map c
   python score.py --embedding JEPA_D3_hist_z_dx_f0              # diagnosis maps (reference = train fold 1)
   python score.py --embedding JEPA_D3_hist_z --map c --reference-fold 1   # same reference -> c_ref1
+  python score.py --embedding JEPA_D3_hist_z --center          # centred maps -> c_ctr, yhat_..._ctr
   python score.py --collect                          # only rebuild metrics_all.csv
 """
 import argparse
@@ -129,6 +136,12 @@ def reference_mask(pts, ref_fold=None):
     if ref_fold is not None:
         ref &= pts["p"].to_numpy() % 2 == ref_fold
     return ref
+
+
+def center(x, pts, ref_fold=None):
+    """Every point minus mu, the mean of the reference points (train, or one half of it with ref_fold)."""
+    mu = x[reference_mask(pts, ref_fold)].astype(np.float64).mean(0)
+    return (x - mu).astype(np.float32)
 
 
 def neighbours(x, pts, metric, k, n_search, device, block=20_000, ref_fold=None):
@@ -317,6 +330,8 @@ def main():
     ap.add_argument("--collect", action="store_true", help="only rebuild metrics_all.csv")
     ap.add_argument("--reference-fold", type=int, choices=[0, 1], default=None,
                     help="reference = train patients with p % 2 == fold only; output in <map>_ref<fold>")
+    ap.add_argument("--center", action="store_true",
+                    help="centre every point on the mean of the reference points first; output in <map>_ctr")
     ap.add_argument("--trajectory-config", default=str(HERE.parent / "bert" / "trajectory_columns.yaml"))
     ap.add_argument("--config", default=str(HERE.parent / "config" / "resilience_config.yaml"))
     ap.add_argument("--seed", type=int, default=0)
@@ -338,10 +353,14 @@ def main():
                 t0 = time.time()
                 # reference half: forced by --reference-fold (own output folder), else the map's own (Z2 maps)
                 ref_fold = args.reference_fold if args.reference_fold is not None else map_info.get("reference_fold")
-                folder = name + (f"_ref{ref_fold}" if args.reference_fold is not None else "")
+                folder = name + (f"_ref{ref_fold}" if args.reference_fold is not None else "") \
+                    + ("_ctr" if args.center else "")
                 print(f"{emb} / {folder} ({map_info['metric']}"
-                      + (f", reference = train fold {ref_fold}" if ref_fold is not None else "") + ")", flush=True)
+                      + (f", reference = train fold {ref_fold}" if ref_fold is not None else "")
+                      + (", centred" if args.center and map_info["metric"] == "cosine" else "") + ")", flush=True)
                 x = np.load(res_dir / "embeddings" / emb / f"{name}.npy")
+                if args.center and map_info["metric"] == "cosine":
+                    x = center(x, pts, ref_fold)
                 nb = neighbours(x, pts, map_info["metric"], rcfg["k"], rcfg["search"], device, ref_fold=ref_fold)
                 out = scores_dir / emb / folder
                 out.mkdir(parents=True, exist_ok=True)

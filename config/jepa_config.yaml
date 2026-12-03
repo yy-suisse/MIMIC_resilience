@@ -34,6 +34,7 @@ models:                    # longest context and longest target, in tokens (as t
 ema: {start: 0.996, end: 1.0}      # teacher momentum, cosine from start to end over the run
 lambda_var: 1.0            # variance term on the context vectors (against collapse)
 lambda_cov: 0.04           # covariance term on the context vectors
+norm_y_hat: true           # layer-normalise y_hat like y before the loss (2026-12-03; runs before: false)
 time_features: 8           # sine/cosine frequencies for delta and L in the predictor
 z_transformer: {layers: 2, heads: 4, ff_mult: 2}   # Z of --variant z_transformer: cross-attention layers
 hist_z: {layers: 3, heads: 4, ff_mult: 2, max_age_days: 40000}   # Z of --variant hist_z (age at T up to ~110 y)

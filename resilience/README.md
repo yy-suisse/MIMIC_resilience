@@ -11,6 +11,7 @@ Goal: find points that look like patients who get disease X, but who do not get 
 | R3 | `build_labels.py` | status of every point per disease and horizon | `labels.parquet`, `label_counts.csv` |
 | R4 | `score.py` | neighbours, score r, gate, list | `scores\<name>\<map>\`, `scores\metrics_all.csv` |
 | R5 | `compare_maps.py` | neighbour and candidate overlap between maps | `scores\compare_maps.csv` |
+| R6 | `order_check.py` | risk order P > T > U around the anchors, centred maps | `order_check\<name>\<map>\`, `order_check\order_all.csv` |
 
 R2 and R3 are independent: the vectors never see a label.
 
@@ -276,12 +277,52 @@ J(A, B) = \frac{|C_A \cap C_B|}{|C_A \cup C_B|}
 - The history block changes about a fifth of the neighbours and about 40 % of the candidates.
 - Equal AUROC, different patients: the choice between maps rests on the lists (tested negatives, "not yet", expert review), not on AUROC.
 
+**Centring** (`--center`, 2026-12-03): before the search, every point of a cosine map minus μ, the mean of the reference points (train, or the reference half with `--reference-fold`).
+
+```math
+\tilde x_i = x_i - \mu, \qquad \mu = \frac{1}{|\text{ref}|}\sum_{j \in \text{ref}} x_j
+```
+
+- Why: a patient vector is a mean of token vectors, and the tokens share a common direction. Averaging keeps the shared part and cancels the patient-specific parts, so long records crowd near μ and every cosine is high. Centring removes μ; the cosine then compares what differs between patients.
+- Output in `<map>_ctr` (after `_ref<fold>`: `c_ref1_ctr`); the uncentred folders stay. The euclidean demo map is not changed (a shift changes no euclidean distance) and is written to `demo_ctr` for complete tables.
+- Compare: `compare_maps.py --pairs JEPA_D3_hist_z/c:JEPA_D3_hist_z/c_ctr`.
+
+## R6 Risk order around the anchors (check 2a, `order_check.py`, 2026-12-03)
+
+Question: walking away from an anchor (a patient who gets X), do we meet first P (X in the horizon), then T (tested for X, all normal), then U (never tested)? A test means the clinician suspected X, so T > U in risk.
+
+- **Maps**: always centred (cosine maps: minus the train mean, then unit length); no option.
+- **Anchors**: points of the evaluated split (`--split`, default val) with status positive. All anchors are kept.
+- **Pool**: all train points with status positive, tested negative or untested. Each patient weighs 1, shared among its pool points.
+- **Per anchor**: the pool ranked by similarity; rank share 0 = closest, 1 = farthest.
+
+```math
+C(a) = \frac{1}{|S|}\sum_{(g,h) \in S} \mathbf{1}\big[m_g(a) < m_h(a)\big], \qquad S = \{(P,T), (P,U), (T,U)\}
+```
+
+- m_g(a): weighted median rank share of group g around anchor a
+- a pair is left out when one of its groups has fewer than `min_group` = 30 pool patients (column `pairs`)
+- C = 1: every pair in order; no order: C ≈ 0.5
+
+```math
+E_g(k) = \frac{W_g(k) / W(k)}{W_g / W}
+```
+
+- W_g(k): weight of group g in rank bin k (10 bins of equal size); W(k): weight of all groups in bin k; W_g, W: the same over the whole pool. E > 1: g over-represented in bin k. Expected near the anchor: E_P > E_T > 1 > E_U.
+
+**Summary** (anchors weighted 1 / their patient's number of anchors): `mean_C` with a 95 % interval (resampling anchor patients) and `p_perm` (shuffles of the pool's group labels; with `n_perm` = 20 the smallest p is 1/21 = 0.048: raise it for the reported results); `share_all_in_order`, `share_none_in_order` (flat or reversed anchors, e.g. X without warning); `in_order_P_T`, `in_order_P_U`, `in_order_T_U`; `m_P`, `m_T`, `m_U`; `tested_share` = weight of T / (T + U) in the pool.
+
+Example: an anchor with m_P = 0.09, m_T = 0.30, m_U = 0.80 → C = 1. A surprise anchor with m_P = 0.60, m_T = 0.59, m_U = 0.61 → C = 1/3 or 2/3 by chance. Bad anchors are not removed: they lower `share_all_in_order` but do not favour any map.
+
+Read a map against `demo` and `bag`: tested patients have richer records, and rich records lie close to each other.
+
 ## Tests (synthetic data, 300 patients)
 
 - Points: the landmark token's day = T in D1, D2, D3; patient lengths match the master table.
 - Vectors = a direct computation one context at a time (difference = float16 rounding); `context_at` leaves training samples unchanged. Same check for the concat hist and Z transformer runs (c and ŷ, max |diff| 1e-4 and 5e-4).
 - Labels: 12 hand-made cases (one per status, boundaries included); every label = a plain-loop recomputation; KDIGO, CKD run, antibiotic runs and ASE on hand cases.
 - Neighbours = brute-force search; r = a direct count; AUROC = scikit-learn; overlap = a brute-force count.
+- Centring and order check (2026-12-03, 900 synthetic patients, `make_synth_order.py`): `score.py` without `--center` = the earlier `score.py` (neighbours, scores, metrics identical); `--center` = the earlier `score.py` on vectors centred by hand on the train mean; demo map identical with and without. `order_check.py`: medians, C and enrichment = a plain numpy recomputation; a group with few patients drops its pairs; y_hat maps use their own horizon only; the random map gives mean C ≈ 0.5.
 - Reference fold (2026-11-29): without a fold, metrics, scores and neighbours are identical to the earlier `score.py`; with fold 1 every neighbour is a train point of an odd patient p (never the own patient), neighbours = brute force on that half, π = the patient-weighted rate of that half; Z2 maps = Z2 run on each context alone (float16 rounding).
 
 ## Commands
@@ -328,6 +369,15 @@ python score.py --embedding JEPA_D3_hist_z_dx_f0                             # r
 python score.py --embedding JEPA_D3_hist_z --map c --reference-fold 1        # c on the same reference -> c_ref1
 python compare_maps.py --pairs JEPA_D3_hist_z/c_ref1:JEPA_D3_hist_z_dx_f0/dx_yhat_g0_h365 JEPA_D3_hist_z/c_ref1:JEPA_D3_hist_z_dx_f0/dx_query_g0_h365
 python compare_maps.py                     # restores the default table (--pairs overwrites compare_maps.csv)
+```
+
+Centring and risk order (2026-12-03):
+
+```
+python score.py --embedding JEPA_D3_hist_z BERT_D3 bag demo random --center      # maps c_ctr, ... (old folders stay)
+python compare_maps.py --pairs JEPA_D3_hist_z/c:JEPA_D3_hist_z/c_ctr
+python order_check.py --embedding JEPA_D3_hist_z BERT_D3 bag demo random         # always centred; anchors from val
+python order_check.py --collect                                                   # only rebuild order_all.csv
 ```
 
 Options:

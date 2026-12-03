@@ -5,6 +5,7 @@ Steps:
   2. student = BERT encoder + segment embedding; teacher = EMA copy of the student; predictor Z
   3. each step: context -> c (student), target -> y (teacher), y_hat = Z(c, delta, L_obs),
      loss = ||y_hat - y||^2 + lambda_var * variance term + lambda_cov * covariance term (on c)
+     (norm_y_hat in the config: y_hat is layer-normalised like y before the loss)
   4. evaluation every --eval-every steps on fixed validation batches, with and without the history block
   5. TensorBoard logs and checkpoints (best.pt, last.pt) in <out-dir>/<run-name>
 
@@ -173,7 +174,8 @@ def main():
     if meta["vocab_size"] != bert_cfg["vocab_size"]:
         raise ValueError("vocabulary of the arrays and of the BERT encoder differ: check min_patients")
     print(f"init {model} (min_patients {min_patients}) from {args.init_run}; variant {args.variant}; "
-          f"{meta['n_patients']['train']:,} train patients; recent_days {jcfg['recent_days']}", flush=True)
+          f"{meta['n_patients']['train']:,} train patients; recent_days {jcfg['recent_days']}; "
+          f"norm_y_hat {jcfg.get('norm_y_hat', False)}", flush=True)
     if args.prepare_only:
         return
 
@@ -206,6 +208,9 @@ def main():
         saved = ck["config"].get("variant", ck["config"]["args"].get("variant", "base"))
         if saved != args.variant:
             raise ValueError(f"{run_dir} was trained with --variant {saved}: resume with the same variant")
+        # a resumed run keeps its own y_hat normalisation (runs before 2026-12-03 have none)
+        jcfg["norm_y_hat"] = bool(ck["config"]["jepa"].get("norm_y_hat", False))
+        predictor.norm_y_hat = jcfg["norm_y_hat"]
         student.load_state_dict(ck["student"])
         teacher.load_state_dict(ck["teacher"])
         predictor.load_state_dict(ck["predictor"])

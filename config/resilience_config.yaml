@@ -71,3 +71,10 @@ search: 400                          # neighbours searched before keeping one po
 n_min: 20                            # fewer countable neighbours: no score (the point gets the prevalence)
 top_q: [0.05, 0.10]                  # list = top q of r among the evaluated points
 n_boot: 200                          # patient bootstrap for the intervals
+
+# ---- order check (order_check.py): P > T > U around the anchors, on centred maps -------------------------
+order_check:
+  bins: 10                           # rank bins of equal size for the enrichment E_g(k)
+  min_group: 30                      # a group with fewer pool patients is left out of the pairs
+  n_perm: 20                         # shuffles of the pool's group labels for the p-value of mean C
+  anchor_block: 32                   # anchors ranked together on the device (pool sorted once per anchor)

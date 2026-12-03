@@ -145,6 +145,16 @@ f(x) = \big[\sin(\pi k u),\ \cos(\pi k u)\big]_{k=1..8}, \qquad u = \frac{\log(1
 - σ_j(c): standard deviation of dimension j of c over the batch; the variance and covariance terms (VICReg) keep c from collapsing to one point
 - λ_var = 1.0, λ_cov = 0.04 by default
 
+**ŷ normalised like y** (`norm_y_hat: true`, runs from 2026-12-03): y is layer-normalised (mean 0, std 1 over its d numbers, length √d), and ŷ now gets the same layer norm before the loss (`run_predictor`, so training, `embed_points.py` and Z2 use the same ŷ). Both vectors then lie on the same sphere, and the MSE becomes a cosine loss:
+
+```math
+\frac{1}{d}\lVert \mathrm{LN}(\hat y) - \mathrm{LN}(y)\rVert^2 = 2\,\big(1 - \cos(\hat y, y)\big)
+```
+
+- LN: layer norm without learned scale; cos: cosine similarity (here the Pearson correlation of the two vectors, both being centred)
+- Before: y normalised, ŷ free, so part of the loss was "match the length", not only "match the direction"
+- Runs before 2026-12-03 have no `norm_y_hat` in their `config.json`: they load and embed exactly as before. A resumed run keeps its own setting.
+
 **Blind guess**: `mean_target_loss` = the prediction loss of always answering the batch's mean target. `pred_ratio` = `pred_loss` / `mean_target_loss`: below 1 means Z uses the context.
 
 ## Optimisation
@@ -190,6 +200,7 @@ First run (JEPA_D3, step 350): `std_c` 0.25 and `var_term` 0.75, the largest par
 | `models.D1/D2/D3` | context and target caps 512 / 800 / 1,000 | longest context and target, in tokens |
 | `ema` | 0.996 → 1.0 | teacher momentum |
 | `lambda_var`, `lambda_cov` | 1.0, 0.04 | anti-collapse terms |
+| `norm_y_hat` | true | layer-normalise ŷ like y before the loss (2026-12-03; older runs: false) |
 | `time_features` | 8 | sine/cosine frequencies for Δ and L |
 | `delta_bins` | 7, 30, 180 | gap ranges for the per-gap loss |
 | `dx.sources` | diagnoses_icd, diagnosis | diagnosis codes of the Z2 target (`train_dx_predictor.py`) |

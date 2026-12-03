@@ -6,6 +6,7 @@
   c        = mean of the student's outputs over the context tokens (gender and padding excluded)
   y        = teacher's outputs averaged per day, then over the days of the target, then layer-normalised
   y_hat    = Z(c, f(delta), f(L_obs))      f = sine and cosine of log(1 + days) at a few frequencies
+             (norm_y_hat: true in the config, runs from 2026-12-03: y_hat is layer-normalised like y)
 
 Three variants of how the context reaches Z (--variant of train_jepa.py, recorded in the run's config):
   base           c = mean over all context tokens; Z = MLP on [c, f(delta), f(L_obs)]
@@ -263,19 +264,23 @@ def context_tokens(h, b, wanted):
 
 
 def make_predictor(dim, jcfg, variant):
-    """Z of a variant (base, concat_hist, z_transformer)."""
+    """Z of a variant (base, concat_hist, z_transformer, hist_z).
+    norm_y_hat (jcfg, default False = runs before 2026-12-03): y_hat is layer-normalised like y (see run_predictor)."""
     sizes = (jcfg["time_features"], jcfg["delta_days"]["max"], jcfg["length_days"]["max"])
     if variant == "concat_hist":
-        return Predictor(dim, *sizes, in_dim=2 * dim + 1)
-    if variant == "z_transformer":
-        z = jcfg.get("z_transformer", {})
-        return TransformerPredictor(dim, *sizes, layers=z.get("layers", 2), heads=z.get("heads", 4),
-                                    ff_mult=z.get("ff_mult", 2))
-    if variant == "hist_z":
-        z = jcfg.get("hist_z", {})
-        return HistZPredictor(dim, *sizes, max_age=z.get("max_age_days", 40000), layers=z.get("layers", 3),
-                              heads=z.get("heads", 4), ff_mult=z.get("ff_mult", 2))
-    return Predictor(dim, *sizes)
+        z = Predictor(dim, *sizes, in_dim=2 * dim + 1)
+    elif variant == "z_transformer":
+        zc = jcfg.get("z_transformer", {})
+        z = TransformerPredictor(dim, *sizes, layers=zc.get("layers", 2), heads=zc.get("heads", 4),
+                                 ff_mult=zc.get("ff_mult", 2))
+    elif variant == "hist_z":
+        zc = jcfg.get("hist_z", {})
+        z = HistZPredictor(dim, *sizes, max_age=zc.get("max_age_days", 40000), layers=zc.get("layers", 3),
+                           heads=zc.get("heads", 4), ff_mult=zc.get("ff_mult", 2))
+    else:
+        z = Predictor(dim, *sizes)
+    z.norm_y_hat = bool(jcfg.get("norm_y_hat", False))    # a setting of the run, not a weight
+    return z
 
 
 def context_inputs(variant, h, b, wanted):
@@ -297,13 +302,21 @@ def context_inputs(variant, h, b, wanted):
 
 def run_predictor(variant, predictor, c, inputs, pair_ctx, delta, length, return_query=False):
     """y_hat of every (context, delta, L) pair; pair_ctx = the context of each pair.
-    hist_z with return_query: also the final query of Z (the patient vector that combines recent, history, age)."""
+    hist_z with return_query: also the final query of Z (the patient vector that combines recent, history, age).
+    norm_y_hat (set by make_predictor): y_hat is layer-normalised like y (mean 0, std 1 over the dimensions, no
+    learned scale), so y and y_hat lie on the same sphere and ||y_hat - y||^2 / dim = 2 (1 - cos(y_hat, y))."""
+    query = None
     if variant == "hist_z":
-        return predictor(inputs, pair_ctx, delta, length, return_query=return_query)
-    if variant == "z_transformer":
-        return predictor(inputs["H"], inputs["pad"], pair_ctx, delta, length)
-    extra = inputs["extra"][pair_ctx] if "extra" in inputs else None
-    return predictor(c[pair_ctx], delta, length, extra=extra)
+        out = predictor(inputs, pair_ctx, delta, length, return_query=return_query)
+        y_hat, query = out if return_query else (out, None)
+    elif variant == "z_transformer":
+        y_hat = predictor(inputs["H"], inputs["pad"], pair_ctx, delta, length)
+    else:
+        extra = inputs["extra"][pair_ctx] if "extra" in inputs else None
+        y_hat = predictor(c[pair_ctx], delta, length, extra=extra)
+    if getattr(predictor, "norm_y_hat", False):
+        y_hat = F.layer_norm(y_hat.float(), y_hat.shape[-1:])
+    return (y_hat, query) if return_query and variant == "hist_z" else y_hat
 
 
 def map_vector(variant, c):
