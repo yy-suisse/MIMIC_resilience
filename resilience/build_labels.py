@@ -25,6 +25,12 @@ Rules (from the MIMIC pilot; thresholds and choices in resilience_config.yaml):
   sepsis  code A40-A41 / R65.2 / 038 / 995.91-92 / 785.52; simplified Adult Sepsis Event (blood culture,
           >= 4 antibiotic days from culture day - 2, one organ dysfunction within 48 h)  test blood culture,
                                                                                          abnormal: organism grown
+  rule: codes (2026-12-04: hf, liver, mi, vte, pancreatitis, af; diseases diagnosed in hospital only)
+          onset = a code of the list, or a drug of the list (only drugs used for X alone, e.g. donepezil);
+          a lab value alone is never an onset (a high troponin is not always an infarction)
+          tests = the lab items of lab_tests, abnormal above / below a cut-off; null_normal: a result without a
+          number ("<0.01", under the detection limit) counts as a normal test. No lab_tests (AF):
+          nobody is tested, so every point with follow-up and no X is untested (only P and U in the order check)
 A diagnosis code takes the start day of its visit (HERO 2a). Labs by collection time, drugs by start time.
 
 Inputs: raw tables (resilience_config.yaml raw), <out>/events_parts (labs, ICU inputs and procedures),
@@ -154,8 +160,15 @@ def load_sources(out, rcfg, diseases):
                            pl.col("icd_code").str.replace_all(r"[.\s]", "").str.to_uppercase()))
     print(f"  diagnoses: {src['dx'].height:,} codes  ({time.time() - t0:.0f}s)", flush=True)
 
-    # labs (collection time), from the events already converted by the trajectory step
-    src["labs"] = part_events(out, "labevents", LAB_ITEMS).drop_nulls("value").collect().sort("subject_id", "time")
+    # labs (collection time), from the events already converted by the trajectory step: the items of the fixed
+    # rules plus the lab_tests of the code-rule diseases. Rows without a number are dropped, except for the items
+    # marked null_normal (their non-numeric result, e.g. "<0.01", is a normal test)
+    tests = [t for k in diseases for t in rcfg["diseases"][k].get("lab_tests", [])]
+    items = sorted(set(LAB_ITEMS) | {t["item"] for t in tests})
+    null_ok = sorted({t["item"] for t in tests if t.get("null_normal", False)})
+    src["labs"] = (part_events(out, "labevents", items)
+                     .filter(pl.col("value").is_not_null() | pl.col("itemid").is_in(null_ok))
+                     .collect().sort("subject_id", "time"))
     print(f"  labs: {src['labs'].height:,} values  ({time.time() - t0:.0f}s)", flush=True)
 
     # death: date of death or in-hospital death time, the earliest
@@ -229,8 +242,28 @@ def code_days(dx, codes):
     return dx.filter(hit).select("subject_id", "day")
 
 
-def lab(labs, item):
-    return labs.filter(pl.col("itemid") == item).select("subject_id", "time", "value").sort("subject_id", "time")
+def lab(labs, item, keep_null=False):
+    """Values of one lab item. keep_null: also the results without a number (null_normal tests only)."""
+    hit = pl.col("itemid") == item
+    if not keep_null:
+        hit = hit & pl.col("value").is_not_null()
+    return labs.filter(hit).select("subject_id", "time", "value").sort("subject_id", "time")
+
+
+def lab_tests(labs, items):
+    """Tests of a code-rule disease: subject_id, time, abnormal, from the lab_tests of the config.
+    Each item: abnormal if value > above (or < below); with null_normal a result without a number is normal.
+    Example: troponin T {item: 51003, above: 0.01, null_normal: true}: 0.25 -> abnormal, 0.005 or "<0.01" -> normal.
+    No item: an empty table, so nobody is tested."""
+    parts = []
+    for t in items:
+        v = pl.col("value")
+        abnormal = (v > t["above"]) if "above" in t else (v < t["below"])
+        parts.append(lab(labs, t["item"], t.get("null_normal", False))
+                     .select("subject_id", "time", abnormal.fill_null(False).alias("abnormal")))
+    if not parts:
+        return pl.DataFrame(schema={**EV, "abnormal": pl.Boolean})
+    return pl.concat(parts)
 
 
 def egfr(creatinine, patients):
@@ -347,6 +380,9 @@ def disease_events(src, key, dcfg, th):
         ase = ase_onsets(src["cultures"], antibiotic_runs(src["antibiotics"]), organ_dysfunction(src, cb))
         onsets = [codes, days(ase)]
         tests = src["cultures"].select("subject_id", "time", pl.col("grown").alias("abnormal"))
+    elif dcfg.get("rule") == "codes":
+        onsets = [codes, drug_days(src["drugs"], dcfg.get("drugs", []))]
+        tests = lab_tests(src["labs"], dcfg.get("lab_tests", []))
     else:
         raise ValueError(f"no rule for disease '{key}'")
     tests = tests.select("subject_id", day_of(pl.col("time")).alias("day"), "abnormal")

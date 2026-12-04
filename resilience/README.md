@@ -70,8 +70,26 @@ Time in days since birth. Horizon window = (T + g, T + g + H], with g = 0 and H 
 | AKI | ICD N17 / 584; KDIGO: creatinine +0.3 mg/dL within 48 h, or ≥ 1.5 × the lowest of 7 days | ≥ 2 creatinine values; > 1.2 mg/dL |
 | Sepsis | ICD A40–A41 / R65.2 / 038 / 995.91–92 / 785.52; simplified Adult Sepsis Event (blood culture + ≥ 4 antibiotic days + one organ dysfunction within 48 h) | blood culture; organism grown |
 
+
+**Code-rule diseases** (2026-12-04, `rule: codes` in the config): onset = a code, or a drug used for X alone; a lab value alone is never an onset (a high troponin is not always an infarction). Test = the lab items of `lab_tests`, abnormal above or below a cut-off; `null_normal` = a result without a number (troponin "<0.01") is a normal test.
+
+| Disease | Codes ICD-10 / ICD-9 | Onset drugs | Test (itemid); abnormal |
+| --- | --- | --- | --- |
+| Heart failure `hf` | I50, I11.0, I13.0/2 / 428, 402.x1, 404.x1/x3 | sacubitril | NT-proBNP (50963); > 300 pg/mL |
+| Chronic liver disease `liver` | K70, K74, K72.1, K76.6 / 571.0–571.3, 571.5–571.6, 572.3 | – | AST (50878) > 40, ALT (50861) > 40 IU/L, bilirubin (50885) > 1.5 mg/dL |
+| Acute MI `mi` | I21, I22 / 410 | – | troponin T (51003); > 0.01 ng/mL, "<0.01" normal |
+| VTE `vte` | I26, I82.4, I82.62 / 415.1, 453.40–42, 453.82 | – | D-dimer (50915, 51196); > 500 ng/mL |
+| Acute pancreatitis `pancreatitis` | K85 / 577.0 | – | lipase (50956); > 180 IU/L |
+| Atrial fibrillation `af` | I48 / 427.31–32 | – | none (no ECG in hosp) |
+
+- Without a test, every point with follow-up and no X is untested: the order check has only P and U.
+- Why these: diagnosed in hospital (acute events or decompensations), with and without a test, risk factors visible in the history; fixed before any result (a panel for the disease-agnostic claim). Check `label_counts.csv`: about 300 positive patients in val or more (pancreatitis may be short).
+- Left out: hypothyroidism, COPD, dementia. MIMIC has diagnosis codes for admissions and ED visits only (omr has no diagnoses), so the first code of a disease diagnosed by the GP is mostly an old disease written down as a comorbidity, not an onset. T2D has the same weakness (AUROC about 0.63).
+- Tests done on almost everyone (troponin, liver panel, as creatinine for AKI) leave few untested patients: the order check keeps a pair only with at least 30 pool patients per group (`tested_share`, `pairs` in `order_all.csv`).
+- Both tokenizations use the same config: codes, itemids and drugs come from the raw tables and `events_parts` (shared by `out_code` and `out_label`), never from the tokens, so the labels do not depend on the token key. The points are built per folder (`p` and `episode` index that folder's arrays); compare the two `points.parquet` before comparing code and label maps (command below).
+
 - A code takes the start day of its visit; labs by collection time; drugs by start time.
-- To confirm with the clinician: the abnormal thresholds, the T2D drug list, the AKI threshold.
+- To confirm with the clinician: the abnormal thresholds, the T2D drug list, the AKI threshold, and every cut-off and drug list of the code-rule diseases (NT-proBNP 300 or 125, the D-dimer units).
 
 ## R4 Resilience score
 
@@ -370,6 +388,30 @@ python score.py --embedding JEPA_D3_hist_z --map c --reference-fold 1        # c
 python compare_maps.py --pairs JEPA_D3_hist_z/c_ref1:JEPA_D3_hist_z_dx_f0/dx_yhat_g0_h365 JEPA_D3_hist_z/c_ref1:JEPA_D3_hist_z_dx_f0/dx_query_g0_h365
 python compare_maps.py                     # restores the default table (--pairs overwrites compare_maps.csv)
 ```
+
+New BERT runs, one tokenization folder at a time (2026-12-04). `embed_points.py` builds the JEPA-format arrays of the folder the first time (D1 for the bag map, D2 / D3 for BERT), and stops when the arrays and the run do not share the token key (folder or vocabulary differ): set `MIMIC_OUT` to the run's key in every new window.
+
+```
+$env:MIMIC_OUT = "D:\MIMIC\out_code"                # then the same with out_label and the _label runs
+python build_points.py
+python build_labels.py
+python embed_points.py --bert-run D:\MIMIC\bert_model\D2_min50_code     # saved as BERT_D2
+python embed_points.py --bert-run D:\MIMIC\bert_model\D3_min50_code     # saved as BERT_D3
+python embed_points.py --baseline bag
+python embed_points.py --baseline demo
+python embed_points.py --baseline random
+python score.py --embedding BERT_D2 BERT_D3 bag demo random
+python score.py --embedding BERT_D2 BERT_D3 bag demo random --center
+python order_check.py --embedding BERT_D2 BERT_D3 bag demo random
+```
+
+Same points in both folders? (prints counts only)
+
+```
+python -c "import polars as pl; a=pl.read_parquet(r'D:\MIMIC\out_code\resilience\points.parquet'); b=pl.read_parquet(r'D:\MIMIC\out_label\resilience\points.parquet'); k=['subject_id','episode_id','T_day','split']; print(a.height, b.height, a.select(k).join(b.select(k), on=k).height)"
+```
+
+Three equal numbers: the same points with the same landmark day. Otherwise compare code and label maps on the points they share.
 
 Centring and risk order (2026-12-03):
 

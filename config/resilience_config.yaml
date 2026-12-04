@@ -58,6 +58,54 @@ diseases:
     codes: [[10, '^A4[01]'], [10, '^R652'], [9, '^038'], [9, '^9959[12]$'], [9, '^78552$']]
     test: blood_culture                                  # onset simplified ASE; abnormal: organism grown (check)
 
+  # ---- code rule (2026-12-04): onset = a code, or a drug used for X alone; a lab value alone is never an onset.
+  # lab_tests: itemid of labevents, abnormal above / below; null_normal = a result without a number ("<0.01") is a
+  # normal test. No lab_tests: nobody is tested (only P and U in the order check). Cut-offs and drugs: check.
+  # Only diseases diagnosed in hospital: MIMIC has codes for admissions and ED visits only, so the first code of an
+  # outpatient disease (hypothyroidism, COPD, dementia: left out) is mostly an old disease written down, not an onset.
+  # Same config for both tokenizations: codes, itemids and drugs are read from the raw tables and events_parts
+  # (itemid codes), never from the tokens, so the labels do not depend on the token key (code or label).
+  hf:
+    name: Heart failure
+    rule: codes
+    gap: 0
+    codes: [[10, '^I50'], [10, '^I110'], [10, '^I13[02]'],
+            [9, '^428'], [9, '^402[019]1$'], [9, '^404[019][13]$']]   # incl. hypertensive heart (and kidney) disease with HF
+    drugs: [sacubitril, entresto]
+    drug_sources: [medrecon, prescriptions]
+    lab_tests: [{item: 50963, above: 300}]                # NT-proBNP pg/mL; 300 = acute rule-out (chronic: 125)
+  liver:
+    name: Chronic liver disease (alcoholic, fibrosis, cirrhosis)
+    rule: codes
+    gap: 0
+    codes: [[10, '^K70'], [10, '^K74'], [10, '^K721'], [10, '^K766'],
+            [9, '^571[0-356]'], [9, '^5723']]              # alcoholic liver disease, fibrosis / cirrhosis, portal hypertension
+    lab_tests: [{item: 50878, above: 40}, {item: 50861, above: 40}, {item: 50885, above: 1.5}]   # AST, ALT IU/L; bilirubin mg/dL
+  mi:
+    name: Acute myocardial infarction
+    rule: codes
+    gap: 0
+    codes: [[10, '^I2[12]'], [9, '^410']]
+    lab_tests: [{item: 51003, above: 0.01, null_normal: true}]   # troponin T ng/mL; normal results are mostly "<0.01"
+  vte:
+    name: Venous thromboembolism (pulmonary embolism, deep vein thrombosis)
+    rule: codes
+    gap: 0
+    codes: [[10, '^I26'], [10, '^I824'], [10, '^I8262'],
+            [9, '^4151'], [9, '^4534[012]$'], [9, '^45382$']]       # acute only: chronic DVT codes left out
+    lab_tests: [{item: 50915, above: 500}, {item: 51196, above: 500}]   # D-dimer ng/mL (FEU or DDU: check the units)
+  pancreatitis:
+    name: Acute pancreatitis
+    rule: codes
+    gap: 0
+    codes: [[10, '^K85'], [9, '^5770$']]
+    lab_tests: [{item: 50956, above: 180}]                # lipase IU/L; 3 x the upper limit (60)
+  af:
+    name: Atrial fibrillation or flutter
+    rule: codes
+    gap: 0
+    codes: [[10, '^I48'], [9, '^4273[12]$']]              # no test: the ECG is not in hosp
+
 thresholds:                          # check
   hba1c_onset: 6.5
   hba1c_abnormal: 5.7

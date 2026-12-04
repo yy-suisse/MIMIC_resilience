@@ -67,9 +67,35 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "bert"))
 sys.path.insert(0, str(HERE.parent / "jepa"))
 from bert_data import SPLITS, load_yaml  # noqa: E402
-from jepa_data import SEGMENT, JepaArrays, context_at, pack_contexts  # noqa: E402
+from jepa_data import SEGMENT, JepaArrays, context_at, pack_contexts, prepare_arrays  # noqa: E402
 from jepa_model import (JepaEncoder, context_inputs, load_bert, make_predictor, map_vector,  # noqa: E402
                         run_predictor)
+
+
+# ---- arrays of the right tokenization ------------------------------------------------------------------
+def check_arrays(arrays_dir, meta, vocab_size, out):
+    """Stop if the arrays do not belong to this output folder or to the encoder's vocabulary.
+    The points (rows p of the arrays) come from <out>/resilience/points.parquet, so the arrays must sit in the same
+    <out> (= MIMIC_OUT); and the token ids must be those the encoder was trained on. Example: MIMIC_OUT =
+    D:\\MIMIC\\out_label with a code run (vocabulary 21,440): label ids (< 16,330) would run without any error and
+    give a wrong map, so this stops instead."""
+    where = Path(arrays_dir).resolve().parent.parent.parent       # <out>/jepa/arrays/<Dk_minN> -> <out>
+    if where != Path(out).resolve():
+        raise SystemExit(f"the arrays {arrays_dir} are not in the output folder {out}: set MIMIC_OUT to the run's "
+                         "token key (code or label)")
+    if vocab_size is not None and meta["vocab_size"] != vocab_size:
+        raise SystemExit(f"vocabulary of the arrays ({meta['vocab_size']:,}) and of the encoder ({vocab_size:,}) "
+                         f"differ: MIMIC_OUT = {out} does not match the run's token key (code or label)")
+
+
+def arrays_of(tcfg, model, min_patients):
+    """<out>/jepa/arrays/<model>_min<N>, built from the master table the first time (as train_jepa.py does), so a
+    new tokenization folder needs no JEPA run before its BERT and bag maps."""
+    arrays_dir = Path(tcfg["paths"]["out"]) / "jepa" / "arrays" / f"{model}_min{min_patients}"
+    if not (arrays_dir / "meta.json").exists():
+        print(f"building JEPA arrays in {arrays_dir} ...", flush=True)
+        prepare_arrays(tcfg, model, min_patients, arrays_dir)
+    return arrays_dir
 
 
 # ---- landmarks -----------------------------------------------------------------------------------
@@ -161,6 +187,7 @@ def jepa_maps(args, tcfg, rcfg, pts, device):
     jcfg, model, arrays_dir = cfg["jepa"], cfg["model"], Path(cfg["arrays"])
     caps = jcfg["models"][model]
     meta = json.loads((arrays_dir / "meta.json").read_text())
+    check_arrays(arrays_dir, meta, cfg.get("bert_config", {}).get("vocab_size"), tcfg["paths"]["out"])
     use_history = not args.no_history
     settings = {} if args.no_history else {     # without history: c only (Z was trained on contexts with history)
         f"yhat_g{s['gap']}_h{s['horizon']}": (s["gap"], s["horizon"]) for s in rcfg["predictions"]}
@@ -210,6 +237,7 @@ def dx_maps(args, tcfg, rcfg, pts, device):
           flush=True)
     caps = jcfg["models"][model]
     meta = json.loads((arrays_dir / "meta.json").read_text())
+    check_arrays(arrays_dir, meta, cfg.get("bert_config", {}).get("vocab_size"), tcfg["paths"]["out"])
     settings = {f"dx_yhat_g{s['gap']}_h{s['horizon']}": (s["gap"], s["horizon"]) for s in rcfg["predictions"]}
     for name, (gap, horizon) in settings.items():
         if gap > jcfg["delta_days"]["max"] or horizon > jcfg["length_days"]["max"]:
@@ -248,8 +276,9 @@ def bert_maps(args, tcfg, rcfg, pts, device):
     model, min_patients = bcfg["args"]["model"], bcfg["min_patients"]
     jcfg = load_yaml(args.jepa_config)                    # recent_days, caps: the same context rules as JEPA
     caps = jcfg["models"][model]
-    arrays_dir = Path(tcfg["paths"]["out"]) / "jepa" / "arrays" / f"{model}_min{min_patients}"
+    arrays_dir = arrays_of(tcfg, model, min_patients)
     meta = json.loads((arrays_dir / "meta.json").read_text())
+    check_arrays(arrays_dir, meta, bcfg["vocab_size"], tcfg["paths"]["out"])
     maps = {"c": np.zeros((pts.height, bert.tok.embedding_dim), np.float32)}
     sizes = []
     for s in SPLITS:
@@ -273,7 +302,7 @@ def bag_map(args, tcfg, rcfg, pts):
 
     jcfg = load_yaml(args.jepa_config)
     model = "D1"
-    arrays_dir = Path(tcfg["paths"]["out"]) / "jepa" / "arrays" / f"{model}_min{tcfg['min_patients']}"
+    arrays_dir = arrays_of(tcfg, model, tcfg["min_patients"])
     meta = json.loads((arrays_dir / "meta.json").read_text())
     caps = jcfg["models"][model]
     rows_all, sizes = [], []
