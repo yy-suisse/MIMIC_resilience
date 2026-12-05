@@ -8,6 +8,8 @@
 param([string[]]$Keys = @("code", "label"))
 $ErrorActionPreference = "Continue"
 $env:PYTHONUNBUFFERED = "1"
+$env:PYTHONUTF8 = "1"                                   # polars tables use box characters: cp1252 cannot write them
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8  # so PowerShell reads Python's UTF-8 output correctly
 Set-Location "C:\Users\yy\Desktop\codes_PhD\jepa_mimic\resilience"
 $log = "D:\MIMIC\eval_bert.log"
 $maps = @("BERT_D2", "BERT_D3", "bag", "demo", "random")
