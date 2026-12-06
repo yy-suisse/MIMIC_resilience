@@ -13,6 +13,9 @@ first, each other patient once):
   diagnosed    all train positive points (X in (T, T + H]); status from the tests in (T, onset] (= up_to_onset of
                positive_tests.py: the test at the diagnosis visit counts), in (T, onset - 1] (before_onset) and in
                (T, T + H] (horizon: the same window as the X-free groups)
+  prevalent    train points with X before T (o <= T); status from the tests at the visit of the patient's first X
+               (admission / ED visit holding o; day o when no visit holds it), window first_visit
+  prevalent_nb the prevalent train points among the first k neighbours of at least one anchor
   positive_nb  the train positives among the first k neighbours of at least one anchor, same three windows
   non_case     all train X-free points (status over (T, T + H]), the population baseline
 Status: tested_abnormal (>= min_tests tests, one abnormal), tested_negative (>= min_tests, all normal), untested.
@@ -75,7 +78,23 @@ def chi2(a, b):
             "n_a": va.sum(), "n_b": vb.sum()}
 
 
-def diagnosed_status(src, rcfg, labels, train, diseases, n_points):
+def first_visit_status(ev, sid, episodes):
+    """Test status at the visit of each patient's first X: tests in [start, end] of the admission / ED visits that
+    hold the first onset day o (union when an ED visit and its admission both hold it); when no visit holds o
+    (onset by an outpatient lab or drug), tests on day o only. Abnormal wins, as everywhere (test_status)."""
+    first = ev["onsets"].group_by("subject_id").agg(pl.col("day").min().alias("o"))
+    p = pl.DataFrame({"subject_id": sid}).with_row_index("i").join(first, on="subject_id", how="left")
+    vis = (p.join(episodes, on="subject_id")
+             .filter((pl.col("start") <= pl.col("o")) & (pl.col("o") <= pl.col("end")))
+             .group_by("i").agg(pl.col("start").min(), pl.col("end").max()))
+    p = (p.join(vis, on="i", how="left").sort("i")
+          .with_columns(lo=pl.coalesce("start", "o") - 1, hi=pl.coalesce("end", "o"),
+                        in_visit=pl.col("start").is_not_null()))
+    st = test_status(p["subject_id"].to_numpy(), p["lo"].to_numpy(), p["hi"].to_numpy(), ev)
+    return st, p["in_visit"].to_numpy()
+
+
+def diagnosed_status(src, rcfg, labels, train, diseases, n_points, episodes):
     """Test status of every train positive point per disease, horizon and window (array over all points,
     "" = not a train positive). Windows: up_to_onset (T, o], before_onset (T, o - 1], horizon (T, T + H]."""
     out = {}
@@ -90,6 +109,13 @@ def diagnosed_status(src, rcfg, labels, train, diseases, n_points):
                 st = np.full(n_points, "", dtype=object)
                 st[pid] = test_status(sid, T, hi, ev)
                 out[key, h, window] = st
+            prev = labels.filter((pl.col("disease") == key) & (pl.col("horizon") == h)
+                                 & (pl.col("status") == "prevalent") & pl.col("point_id").is_in(train))
+            st = np.full(n_points, "", dtype=object)
+            st[prev["point_id"].to_numpy()], in_visit = first_visit_status(ev, prev["subject_id"].to_numpy(), episodes)
+            out[key, h, "first_visit"] = st
+            print(f"  {key} H={h}: first X inside an admission / ED visit for {in_visit.mean():.0%} of the prevalent "
+                  "train points", flush=True)
     return out
 
 
@@ -123,7 +149,11 @@ def main():
 
     print("reading the raw data for the diagnosed patients ...", flush=True)
     src = load_sources(out, rcfg, diseases)
-    diag = diagnosed_status(src, rcfg, labels, train, diseases, pts.height)
+    episodes = (pl.read_parquet(out / "episodes.parquet", columns=["subject_id", "start_days_since_birth",
+                                                                   "end_days_since_birth"])
+                  .select("subject_id", pl.col("start_days_since_birth").cast(pl.Int32).alias("start"),
+                          pl.col("end_days_since_birth").cast(pl.Int32).alias("end")))
+    diag = diagnosed_status(src, rcfg, labels, train, diseases, pts.height, episodes)
     windows = ["up_to_onset", "before_onset", "horizon"]
     print(f"diagnosed done ({time.time() - t0:.0f}s)", flush=True)
 
@@ -148,6 +178,9 @@ def main():
                 non_case = weighted(pl.DataFrame({"subject_id": subject[free], "status": status[free]}))
                 is_pos = (split == "train") & (status == "positive")
                 groups_fixed = {("non_case", "horizon"): non_case}
+                is_prev_all = (split == "train") & (status == "prevalent")
+                groups_fixed["prevalent", "first_visit"] = weighted(pl.DataFrame(
+                    {"subject_id": subject[is_prev_all], "status": diag[key, h, "first_visit"][is_prev_all]}))
                 for wd in windows:
                     st = diag[key, h, wd]
                     groups_fixed["diagnosed", wd] = weighted(pl.DataFrame({"subject_id": subject[is_pos],
@@ -159,6 +192,10 @@ def main():
                     res_r = res[r[res] >= r_cut]
                     groups = dict(groups_fixed)
                     pos_nb = nbk[is_pos[nbk]]          # train positives among the anchors' neighbours
+                    is_prev = (split == "train") & (status == "prevalent")
+                    prev_nb = nbk[is_prev[nbk]]        # train prevalent points among the anchors' neighbours
+                    groups["prevalent_nb", "first_visit"] = weighted(pl.DataFrame(
+                        {"subject_id": subject[prev_nb], "status": diag[key, h, "first_visit"][prev_nb]}))
                     for wd in windows:
                         groups["positive_nb", wd] = weighted(pl.DataFrame({"subject_id": subject[pos_nb],
                                                                            "status": diag[key, h, wd][pos_nb]}))
