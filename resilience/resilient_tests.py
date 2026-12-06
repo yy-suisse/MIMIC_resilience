@@ -10,8 +10,10 @@ first, each other patient once):
                (tested_abnormal, tested_negative, untested: follow-up to T + H and no X); status over (T, T + H]
   resilient_r  the resilient points whose own score r is in the top q of the train evaluated points (high
                neighbour risk, as the candidate list of score.py)
-  diagnosed    train positive points; status from the tests in (T, onset] (= up_to_onset of positive_tests.py:
-               the test at the diagnosis visit counts) and in (T, onset - 1] (before_onset)
+  diagnosed    all train positive points (X in (T, T + H]); status from the tests in (T, onset] (= up_to_onset of
+               positive_tests.py: the test at the diagnosis visit counts), in (T, onset - 1] (before_onset) and in
+               (T, T + H] (horizon: the same window as the X-free groups)
+  positive_nb  the train positives among the first k neighbours of at least one anchor, same three windows
   non_case     all train X-free points (status over (T, T + H]), the population baseline
 Status: tested_abnormal (>= min_tests tests, one abnormal), tested_negative (>= min_tests, all normal), untested.
 
@@ -73,18 +75,21 @@ def chi2(a, b):
             "n_a": va.sum(), "n_b": vb.sum()}
 
 
-def diagnosed_tables(src, rcfg, labels, train, diseases):
-    """Diagnosed (train positives) per disease, horizon and window: weighted status tables."""
+def diagnosed_status(src, rcfg, labels, train, diseases, n_points):
+    """Test status of every train positive point per disease, horizon and window (array over all points,
+    "" = not a train positive). Windows: up_to_onset (T, o], before_onset (T, o - 1], horizon (T, T + H]."""
     out = {}
     for key in diseases:
         ev = disease_events(src, key, rcfg["diseases"][key], rcfg["thresholds"])
         for h in rcfg["horizons"]:
             pos = labels.filter((pl.col("disease") == key) & (pl.col("horizon") == h)
                                 & (pl.col("status") == "positive") & pl.col("point_id").is_in(train))
-            sid, T, o = pos["subject_id"].to_numpy(), pos["T"].to_numpy(), pos["onset_day"].to_numpy()
-            for window, hi in [("up_to_onset", o), ("before_onset", o - 1)]:
-                st = test_status(sid, T, hi, ev)
-                out[key, h, window] = weighted(pl.DataFrame({"subject_id": sid, "status": st}))
+            pid, sid = pos["point_id"].to_numpy(), pos["subject_id"].to_numpy()
+            T, o = pos["T"].to_numpy(), pos["onset_day"].to_numpy()
+            for window, hi in [("up_to_onset", o), ("before_onset", o - 1), ("horizon", T + h)]:
+                st = np.full(n_points, "", dtype=object)
+                st[pid] = test_status(sid, T, hi, ev)
+                out[key, h, window] = st
     return out
 
 
@@ -118,7 +123,8 @@ def main():
 
     print("reading the raw data for the diagnosed patients ...", flush=True)
     src = load_sources(out, rcfg, diseases)
-    diag = diagnosed_tables(src, rcfg, labels, train, diseases)
+    diag = diagnosed_status(src, rcfg, labels, train, diseases, pts.height)
+    windows = ["up_to_onset", "before_onset", "horizon"]
     print(f"diagnosed done ({time.time() - t0:.0f}s)", flush=True)
 
     for emb in args.embedding:
@@ -140,15 +146,22 @@ def main():
                 anchors = np.nonzero((split == args.split) & (status == "positive"))[0]
                 free = (split == "train") & np.isin(status, NON_CASE)
                 non_case = weighted(pl.DataFrame({"subject_id": subject[free], "status": status[free]}))
-                groups_fixed = {("non_case", "horizon"): non_case,
-                                ("diagnosed", "up_to_onset"): diag[key, h, "up_to_onset"],
-                                ("diagnosed", "before_onset"): diag[key, h, "before_onset"]}
+                is_pos = (split == "train") & (status == "positive")
+                groups_fixed = {("non_case", "horizon"): non_case}
+                for wd in windows:
+                    st = diag[key, h, wd]
+                    groups_fixed["diagnosed", wd] = weighted(pl.DataFrame({"subject_id": subject[is_pos],
+                                                                           "status": st[is_pos]}))
                 for k in args.k:
                     nbk = np.asarray(nb[anchors, :k]).ravel()
                     nbk = np.unique(nbk[nbk >= 0])
                     res = nbk[free[nbk]]
                     res_r = res[r[res] >= r_cut]
                     groups = dict(groups_fixed)
+                    pos_nb = nbk[is_pos[nbk]]          # train positives among the anchors' neighbours
+                    for wd in windows:
+                        groups["positive_nb", wd] = weighted(pl.DataFrame({"subject_id": subject[pos_nb],
+                                                                           "status": diag[key, h, wd][pos_nb]}))
                     groups["resilient", "horizon"] = weighted(pl.DataFrame({"subject_id": subject[res],
                                                                             "status": status[res]}))
                     groups["resilient_r", "horizon"] = weighted(pl.DataFrame({"subject_id": subject[res_r],
@@ -157,10 +170,12 @@ def main():
                         rows.append(t.with_columns(disease=pl.lit(key), horizon=pl.lit(h, pl.Int32),
                                                    k=pl.lit(k, pl.Int32), group=pl.lit(g), window=pl.lit(window)))
                     for g in ["resilient", "resilient_r"]:
-                        for vs in [("diagnosed", "up_to_onset"), ("non_case", "horizon")]:
+                        for vs in [("diagnosed", "up_to_onset"), ("diagnosed", "horizon"),
+                                   ("positive_nb", "up_to_onset"), ("positive_nb", "horizon"), ("non_case", "horizon")]:
                             c = chi2(groups[g, "horizon"], groups[vs])
                             if c:
-                                tests.append({"disease": key, "horizon": h, "k": k, "group": g, "versus": vs[0], **c})
+                                tests.append({"disease": key, "horizon": h, "k": k, "group": g, "versus": vs[0],
+                                              "versus_window": vs[1], **c})
             print(f"{emb} {key} done ({time.time() - t0:.0f}s)", flush=True)
 
         table = (pl.concat(rows, how="diagonal")
@@ -169,14 +184,14 @@ def main():
                            "patients", "share_patients")
                    .sort("disease", "horizon", "k", "group", "window", "status"))
         tab_t = (pl.DataFrame(tests).with_columns(embedding=pl.lit(emb), map=pl.lit(args.map))
-                   .select("embedding", "map", "disease", "horizon", "k", "group", "versus", "chi2", "dof", "p",
+                   .select("embedding", "map", "disease", "horizon", "k", "group", "versus", "versus_window", "chi2", "dof", "p",
                            "cramer_v", "n_a", "n_b"))
         table.write_csv(save_dir / f"{emb}_{args.map}.csv")
         tab_t.write_csv(save_dir / f"{emb}_{args.map}_chi2.csv")
         with pl.Config(tbl_rows=400, tbl_cols=12, float_precision=3):
             print(table.filter((pl.col("horizon") == 365) & (pl.col("k") == max(args.k))
                                & (pl.col("window") != "before_onset"))
-                       .pivot(on="status", index=["disease", "group"], values="share_patients"))
+                       .pivot(on="status", index=["disease", "group", "window"], values="share_patients"))
             print(tab_t.filter(pl.col("horizon") == 365))
         print(f"written {save_dir / f'{emb}_{args.map}.csv'} ({time.time() - t0:.0f}s)", flush=True)
 
