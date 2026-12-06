@@ -12,6 +12,7 @@ Goal: find points that look like patients who get disease X, but who do not get 
 | R4 | `score.py` | neighbours, score r, gate, list | `scores\<name>\<map>\`, `scores\metrics_all.csv` |
 | R5 | `compare_maps.py` | neighbour and candidate overlap between maps | `scores\compare_maps.csv` |
 | R6 | `order_check.py` | risk order P > T > U around the anchors, centred maps | `order_check\<name>\<map>\`, `order_check\order_all.csv` |
+| R7 | `positive_tests.py`, `resilient_tests.py` | test status (abnormal / negative / untested) of the diagnosed patients, and of the X-free neighbours of the anchors (resilient), with chi-square vs diagnosed and vs all X-free | `positive_tests.csv`, `resilient_tests\<name>_<map>.csv`, `..._chi2.csv` |
 
 R2 and R3 are independent: the vectors never see a label.
 
