@@ -30,6 +30,8 @@ Ablations, c only (gender + recent window, no history block):
 Baselines (--baseline):
   bag                 the concepts of the same context (history items once, recent window counted), log counts
                       x idf, reduced to 256 dimensions by a truncated SVD fitted on train points
+                      --bag-model D3 --no-history: every token of BERT D3's own context (same 30-day window,
+                      no history), saved as bag_D3_nohist: the input-matched baseline of BERT D3
   demo                age, sex and history depth log(1 + h), standardised on train points (euclidean distance)
   random              random vectors (sanity check: expected AUROC 0.5)
 
@@ -296,13 +298,16 @@ def bert_maps(args, tcfg, rcfg, pts, device):
 
 # ---- baselines ------------------------------------------------------------------------------------------
 def bag_map(args, tcfg, rcfg, pts):
-    """Bag of codes of the same context as the JEPA maps (concepts only: the D1 arrays), idf, truncated SVD."""
+    """Bag of codes of the same context as the JEPA maps (concepts only: the D1 arrays), idf, truncated SVD.
+    --bag-model D2 / D3 and --no-history: every token of BERT Dk's own context (same arrays, caps and 30-day window,
+    no history block), so the bag sees exactly what BERT Dk sees, without order or attention."""
     from scipy import sparse
     from sklearn.decomposition import TruncatedSVD
 
     jcfg = load_yaml(args.jepa_config)
-    model = "D1"
+    model = args.bag_model
     arrays_dir = arrays_of(tcfg, model, tcfg["min_patients"])
+    use_history = not args.no_history
     meta = json.loads((arrays_dir / "meta.json").read_text())
     caps = jcfg["models"][model]
     rows_all, sizes = [], []
@@ -313,7 +318,7 @@ def bag_map(args, tcfg, rcfg, pts):
         a = JepaArrays(arrays_dir / s, meta, jcfg)
         tokens = a.f["tokens"]
         indptr, indices, data = [0], [], []
-        for ids_, ctx in batches_of_contexts(a, sub, jcfg, caps, 2048):
+        for ids_, ctx in batches_of_contexts(a, sub, jcfg, caps, 2048, use_history):
             sizes.append(context_sizes(ids_, ctx))
             for c in ctx:
                 ids, counts = np.unique(np.asarray(tokens[c["idx"][1:]]), return_counts=True)   # gender left out
@@ -339,7 +344,8 @@ def bag_map(args, tcfg, rcfg, pts):
     svd = TruncatedSVD(n_components=dim, algorithm="randomized", random_state=args.seed).fit(X[fit])
     z = svd.transform(X).astype(np.float32)
     print(f"bag: {X.shape[1]:,} concepts -> {dim} dims, explained variance {svd.explained_variance_ratio_.sum():.3f}")
-    info = {"kind": "bag", "arrays": str(arrays_dir), "recent_days": jcfg["recent_days"], "dim": dim,
+    info = {"kind": "bag", "arrays": str(arrays_dir), "model": model, "history": use_history,
+            "recent_days": jcfg["recent_days"], "dim": dim,
             "fit_points": int(len(fit)), "explained_variance": float(svd.explained_variance_ratio_.sum()),
             "maps": {"bag": {"metric": "cosine"}}}
     return {"bag": z}, pl.concat(sizes).sort("point_id"), info
@@ -371,7 +377,10 @@ def main():
     what.add_argument("--baseline", choices=["bag", "demo", "random"])
     what.add_argument("--dx-run", help="diagnosis predictor run (train_dx_predictor.py), e.g. "
                                        "D:\\MIMIC\\jepa_model\\JEPA_D3_hist_z_dx_f0")
-    ap.add_argument("--no-history", action="store_true", help="JEPA run: contexts without the history block (c only)")
+    ap.add_argument("--no-history", action="store_true",
+                    help="JEPA run or bag baseline: contexts without the history block (JEPA: c only)")
+    ap.add_argument("--bag-model", default="D1", choices=["D1", "D2", "D3"],
+                    help="bag baseline: token arrays and context caps of this model (D1 = concepts only)")
     ap.add_argument("--checkpoint", default="best.pt", help="best.pt or last.pt of the run")
     ap.add_argument("--name", default=None, help="output folder name (default: run folder name, or the baseline)")
     ap.add_argument("--trajectory-config", default=str(HERE.parent / "bert" / "trajectory_columns.yaml"))
@@ -401,7 +410,8 @@ def main():
         name = args.name or ("BERT_" + bcfg["args"]["model"] + suffix)
         maps, sizes, info = bert_maps(args, tcfg, rcfg, pts, torch.device(args.device))
     elif args.baseline == "bag":
-        name = args.name or "bag"
+        name = args.name or ("bag" + ("" if args.bag_model == "D1" else "_" + args.bag_model)
+                             + ("_nohist" if args.no_history else ""))
         maps, sizes, info = bag_map(args, tcfg, rcfg, pts)
     elif args.baseline == "demo":
         name = args.name or "demo"
