@@ -169,6 +169,8 @@ def main():
                 status[lab["point_id"].to_numpy()] = lab["status"].to_numpy()
                 r = np.full(pts.height, np.nan)
                 sc = scores.filter((pl.col("disease") == key) & (pl.col("horizon") == h))
+                if sc.height == 0:                 # a y_hat / query map is scored on its own horizon only
+                    continue
                 r[sc["point_id"].to_numpy()] = sc["r"].to_numpy()
                 # high r = top q of the train evaluated points (own label known), unweighted quantile
                 ev_train = (split == "train") & np.isin(status, NON_CASE + ["positive"]) & ~np.isnan(r)
