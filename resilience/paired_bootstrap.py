@@ -20,6 +20,9 @@ Usage (PowerShell):
   cd C:\\Users\\yy\\Desktop\\codes_PhD\\jepa_mimic\\resilience
   python paired_bootstrap.py --a BERT_D3/c_ctr --b JEPA_D3_hist_z_code/c_ctr
   python paired_bootstrap.py --a BERT_D3/c_ctr --b JEPA_D3_hist_z_code/query_g0_h365_ctr --n-boot 2000
+  python paired_bootstrap.py --a BERT_D3/c_ctr --b D:\MIMIC\out_label\resilience\scores\BERT_D2\c_ctr   # across token keys
+Across token keys (code vs label): the points and labels of out_code and out_label are identical (same point_id,
+same status), so a map of the other key can be given as an absolute folder.
 """
 import argparse
 import sys
@@ -45,8 +48,23 @@ def holm(p):
     return out
 
 
+def map_dir(scores_dir, name):
+    """<embedding>/<map> under this MIMIC_OUT, or an absolute map folder (e.g. the other token key's scores:
+    D:\MIMIC\out_label\resilience\scores\BERT_D2\c_ctr). The points and labels must be the same in both folders."""
+    return Path(name) if Path(name).is_absolute() else scores_dir / name
+
+
+def map_tag(name):
+    """File-name tag of a map: <key>-<embedding>-<map> for an absolute folder, <embedding>-<map> otherwise."""
+    p = Path(name)
+    if p.is_absolute():
+        key = p.parts[-5] if len(p.parts) >= 5 else ""                  # <out>/resilience/scores/<emb>/<map>
+        return f"{key}-{p.parts[-2]}-{p.parts[-1]}"
+    return name.replace("/", "-")
+
+
 def load_map(scores_dir, name):
-    d = scores_dir / name
+    d = map_dir(scores_dir, name)
     sc = pl.read_parquet(d / "scores.parquet").select("point_id", "disease", "horizon", "r")
     met = pl.read_csv(d / "metrics.csv")
     return sc, met
@@ -138,7 +156,7 @@ def main():
     out = out.sort(["metric", "horizon", "split", "disease"])
     folder = scores_dir / "paired"
     folder.mkdir(exist_ok=True)
-    path = folder / f"{args.a.replace('/', '-')}__vs__{args.b.replace('/', '-')}.csv"
+    path = folder / f"{map_tag(args.a)}__vs__{map_tag(args.b)}.csv"
     out.write_csv(path)
     with pl.Config(tbl_rows=100, tbl_cols=12, float_precision=3):
         print(out.filter(pl.col("metric").is_in(["auroc", "ppv_5"]))
