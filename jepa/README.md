@@ -445,9 +445,9 @@ The loss stays MSE (InfoNCE is implemented but was rejected: random batch negati
 
 ```
 $env:MIMIC_OUT = "D:\MIMIC\out_code"
-python train_jepa.py --init-run D:\MIMIC\bert_model\D3_min50_code --variant hist_z --run-name JEPA_D3_hist_z_cs_code --target clinical --time-grid --max-steps 30000
+python train_jepa.py --init-run D:\MIMIC\bert_model\D3_min50_code --variant hist_z --run-name JEPA_D3_hist_z_cs_code --target clinical --time-grid --max-steps 60000
 $env:MIMIC_OUT = "D:\MIMIC\out_label"
-python train_jepa.py --init-run D:\MIMIC\bert_model\D2_min50_label --variant hist_z --run-name JEPA_D2_hist_z_cs_label --target clinical --time-grid --max-steps 30000
+python train_jepa.py --init-run D:\MIMIC\bert_model\D2_min50_label --variant hist_z --run-name JEPA_D2_hist_z_cs_label --target clinical --time-grid --max-steps 60000
 ```
 
 ## Code
