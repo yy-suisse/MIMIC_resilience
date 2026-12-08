@@ -25,7 +25,7 @@ Usage (PowerShell), from the jepa folder:
 Target v2 (2026-12-08, see the config): --target clinical (only the diagnoses, drugs and procedures of the window,
 recurrent ones included; no labs, no bedside readings), --time-grid (delta and L drawn from discrete grids instead
 of continuous log draws), --loss infonce (y_hat must be closest to its own target among the batch's targets).
-  python train_jepa.py --init-run D:\\MIMIC\\bert_model\\D3_min50_code --variant hist_z --run-name JEPA_D3_hist_z_code_v2 --target clinical --time-grid --loss infonce --max-steps 30000
+  python train_jepa.py --init-run D:\\MIMIC\\bert_model\\D3_min50_code --variant hist_z --run-name JEPA_D3_hist_z_cs_code --target clinical --time-grid --max-steps 30000   # hist_z-CS
 """
 import argparse
 import json

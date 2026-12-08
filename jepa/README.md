@@ -430,20 +430,24 @@ Conclusion: the target (mean of every event of the window) is dominated by the p
 pathology is a small and unpredictable part; MSE to it rewards average futures. The map query (delta 0, L 365) was ~0.4 % of the
 training pairs. `--target-age fixed | jitter` (target windows without the real age) exist but are not recommended: age is only 5 % of y.
 
-Target v2 (options of `train_jepa.py`, defaults unchanged; design chosen by yy, 2026-12-08):
+Variant **hist_z-CS** ("clinical state"; options of `train_jepa.py`, defaults unchanged; design chosen by yy, 2026-12-08).
+The loss stays MSE (InfoNCE is implemented but was rejected: random batch negatives are too easy).
 - `--target clinical`: the target holds only the diagnoses (ICD, ED), drugs (prescriptions, pyxis, medrecon) and ICD procedures
   of the window, recurrent ones included (a chronic disease or a repeated treatment is part of the patient's state); no labs,
   no bedside readings. All are concept tokens. A window without such an event is drawn again. Check on 300 validation
   patients: 614 windows, median 24 tokens; prescriptions 66 % of the tokens, ICD diagnoses 19 %, medrecon 7 %, pyxis 5 %.
 - `--time-grid`: delta and L drawn uniformly from discrete grids, delta in {0, 7, 14, 30, 60, 90, 180, 365, 730} days,
   L in {1, 2, 3, 6, 9, 12, 18, 24} months (Z's L features extended to 720 days), instead of continuous log draws.
-- `--loss infonce`: y_hat must be closest (cosine / 0.1) to its own target among the batch's targets; other windows of the
+- (not used) `--loss infonce`: y_hat must be closest (cosine / 0.1) to its own target among the batch's targets; other windows of the
   same patient are neither positive nor negative. Checked against a brute-force computation. Validation logs `infonce`,
   `top1`, `retrieval` (0.5 = chance), per gap; best.pt = lowest validation infonce.
 - (`--target new_events`, first event of each concept only, is implemented but not used.)
 
 ```
-python train_jepa.py --init-run D:\MIMIC\bert_model\D3_min50_code --variant hist_z --run-name JEPA_D3_hist_z_code_v2 --target clinical --time-grid --loss infonce --max-steps 30000
+$env:MIMIC_OUT = "D:\MIMIC\out_code"
+python train_jepa.py --init-run D:\MIMIC\bert_model\D3_min50_code --variant hist_z --run-name JEPA_D3_hist_z_cs_code --target clinical --time-grid --max-steps 30000
+$env:MIMIC_OUT = "D:\MIMIC\out_label"
+python train_jepa.py --init-run D:\MIMIC\bert_model\D2_min50_label --variant hist_z --run-name JEPA_D2_hist_z_cs_label --target clinical --time-grid --max-steps 30000
 ```
 
 ## Code
