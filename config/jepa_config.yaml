@@ -22,6 +22,13 @@ n_pairs: 4                 # (delta, L) pairs drawn per context, so Z cannot ign
 delta_days: {min: 0, max: 730}     # gap after T, drawn on a log scale
 length_days: {min: 1, max: 365}    # target window length, drawn on a log scale
 max_pair_tries: 10         # draws allowed to find a non-empty target before giving up on a pair
+target_age: absolute       # age channel of the target tokens (teacher input):
+                           #   absolute  real age in days (runs up to 2026-12-07)
+                           #   fixed     every target window starts at the same age (target_age_ref) and keeps its
+                           #             real day spacing: the target no longer carries the patient's age, so Z
+                           #             cannot match y by age (diagnostics 2026-12-08: age alone retrieves the
+                           #             patient's own future target at 0.998 within a batch)
+target_age_ref: 18262      # days (50 years): start age of every target window with target_age: fixed
 
 # ---- lengths ------------------------------------------------------------------------------
 row_len: 1024              # positions per packed row (contexts and targets are packed separately)

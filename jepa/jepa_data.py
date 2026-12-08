@@ -232,7 +232,10 @@ def build_sample(a, p, jcfg, caps, rng, use_history=True):
             if len(idx):
                 idx = keep_whole_pieces(idx, piece, caps["target_cap"])
                 observed = min(length, last_day - start)          # the window may run past the patient's data
-                targets.append({"idx": idx, "delta": delta, "length": observed})
+                # target_age fixed: the target's days are shifted so that the window starts at target_age_ref
+                # (same day spacing, no patient age); pack() subtracts age_offset from every token's age
+                offset = start - jcfg["target_age_ref"] if jcfg.get("target_age", "absolute") == "fixed" else 0
+                targets.append({"idx": idx, "delta": delta, "length": observed, "age_offset": offset})
                 break
     if not targets:
         return None
@@ -274,7 +277,7 @@ def pack(items, arrays, row_len, value_id):
             timeless = item.get("timeless", np.zeros(n, bool))
             t["ids"][b, sl] = f["tokens"][idx]
             t["src"][b, sl] = f["source"][idx]
-            t["age"][b, sl] = np.where(timeless, -1, f["age"][idx])
+            t["age"][b, sl] = np.where(timeless, -1, np.asarray(f["age"][idx]) - item.get("age_offset", 0))
             t["sec"][b, sl] = np.where(timeless, -1, f["sec"][idx])
             t["value"][b, sl] = np.nan_to_num(value)
             t["value_on"][b, sl] = (np.asarray(f["tokens"][idx]) == value_id) & ~np.isnan(value)

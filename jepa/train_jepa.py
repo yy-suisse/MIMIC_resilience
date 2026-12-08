@@ -48,6 +48,8 @@ def parse_args():
     ap.add_argument("--config", default=str(HERE.parent / "config" / "jepa_config.yaml"))
     ap.add_argument("--trajectory-config", default=str(HERE.parent / "bert" / "trajectory_columns.yaml"))
     ap.add_argument("--recent-days", type=int, default=None, help="overrides recent_days of the config")
+    ap.add_argument("--target-age", choices=["absolute", "fixed"], default=None,
+                    help="overrides target_age of the config: fixed = target windows carry no patient age")
     ap.add_argument("--out-dir", default=r"D:\MIMIC\jepa_model")
     ap.add_argument("--variant", default="base", choices=VARIANTS,
                     help="how the context reaches Z: base (mean), concat_hist, z_transformer, hist_z")
@@ -160,6 +162,8 @@ def main():
     jcfg, tcfg = load_yaml(args.config), load_yaml(args.trajectory_config)
     if args.recent_days is not None:
         jcfg["recent_days"] = args.recent_days
+    if args.target_age is not None:
+        jcfg["target_age"] = args.target_age
     device = torch.device(args.device)
 
     # 1) the BERT encoder decides the model (D1, D2, D3) and the vocabulary cut-off
@@ -175,6 +179,7 @@ def main():
         raise ValueError("vocabulary of the arrays and of the BERT encoder differ: check min_patients")
     print(f"init {model} (min_patients {min_patients}) from {args.init_run}; variant {args.variant}; "
           f"{meta['n_patients']['train']:,} train patients; recent_days {jcfg['recent_days']}; "
+          f"target_age {jcfg.get('target_age', 'absolute')}; "
           f"norm_y_hat {jcfg.get('norm_y_hat', False)}", flush=True)
     if args.prepare_only:
         return
@@ -210,6 +215,7 @@ def main():
             raise ValueError(f"{run_dir} was trained with --variant {saved}: resume with the same variant")
         # a resumed run keeps its own y_hat normalisation (runs before 2026-12-03 have none)
         jcfg["norm_y_hat"] = bool(ck["config"]["jepa"].get("norm_y_hat", False))
+        jcfg["target_age"] = ck["config"]["jepa"].get("target_age", "absolute")      # and its target age rule
         predictor.norm_y_hat = jcfg["norm_y_hat"]
         student.load_state_dict(ck["student"])
         teacher.load_state_dict(ck["teacher"])
