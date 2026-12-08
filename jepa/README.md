@@ -443,7 +443,7 @@ Target v2 (options of `train_jepa.py`, defaults unchanged; design chosen by yy, 
 - (`--target new_events`, first event of each concept only, is implemented but not used.)
 
 ```
-python train_jepa.py --init-run D:\MIMICert_model\D3_min50_code --variant hist_z --run-name JEPA_D3_hist_z_code_v2 --target clinical --time-grid --loss infonce --max-steps 30000
+python train_jepa.py --init-run D:\MIMIC\bert_model\D3_min50_code --variant hist_z --run-name JEPA_D3_hist_z_code_v2 --target clinical --time-grid --loss infonce --max-steps 30000
 ```
 
 ## Code
