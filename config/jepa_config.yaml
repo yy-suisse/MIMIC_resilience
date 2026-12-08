@@ -28,7 +28,11 @@ target_age: absolute       # age channel of the target tokens (teacher input):
                            #             real day spacing: the target no longer carries the patient's age, so Z
                            #             cannot match y by age (diagnostics 2026-12-08: age alone retrieves the
                            #             patient's own future target at 0.998 within a batch)
+                           #   jitter    the whole target window is shifted by one random offset in
+                           #             [-target_age_jitter, +target_age_jitter] days: ages stay realistic and
+                           #             near the truth, day spacing is kept, the exact age is not predictable
 target_age_ref: 18262      # days (50 years): start age of every target window with target_age: fixed
+target_age_jitter: 3650    # days (10 years): largest shift of a target window with target_age: jitter
 
 # ---- lengths ------------------------------------------------------------------------------
 row_len: 1024              # positions per packed row (contexts and targets are packed separately)

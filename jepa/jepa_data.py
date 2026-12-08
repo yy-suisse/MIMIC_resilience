@@ -234,7 +234,18 @@ def build_sample(a, p, jcfg, caps, rng, use_history=True):
                 observed = min(length, last_day - start)          # the window may run past the patient's data
                 # target_age fixed: the target's days are shifted so that the window starts at target_age_ref
                 # (same day spacing, no patient age); pack() subtracts age_offset from every token's age
-                offset = start - jcfg["target_age_ref"] if jcfg.get("target_age", "absolute") == "fixed" else 0
+                # target_age jitter: the whole window is shifted by one random offset, uniform in
+                # [-target_age_jitter, +target_age_jitter] days: real-looking ages near the truth, same spacing,
+                # but the exact age is no longer predictable from "age at T + delta"
+                mode = jcfg.get("target_age", "absolute")
+                if mode == "fixed":
+                    offset = start - jcfg["target_age_ref"]
+                elif mode == "jitter":
+                    j = int(jcfg.get("target_age_jitter", 3650))
+                    offset = int(rng.integers(-j, j + 1))
+                    offset = min(offset, int(age[idx].min()) - 1)          # never below day 1 of life
+                else:
+                    offset = 0
                 targets.append({"idx": idx, "delta": delta, "length": observed, "age_offset": offset})
                 break
     if not targets:

@@ -48,8 +48,9 @@ def parse_args():
     ap.add_argument("--config", default=str(HERE.parent / "config" / "jepa_config.yaml"))
     ap.add_argument("--trajectory-config", default=str(HERE.parent / "bert" / "trajectory_columns.yaml"))
     ap.add_argument("--recent-days", type=int, default=None, help="overrides recent_days of the config")
-    ap.add_argument("--target-age", choices=["absolute", "fixed"], default=None,
-                    help="overrides target_age of the config: fixed = target windows carry no patient age")
+    ap.add_argument("--target-age", choices=["absolute", "fixed", "jitter"], default=None,
+                    help="overrides target_age of the config: fixed = every target window starts at age 50; "
+                         "jitter = each target window shifted by a random offset of up to +-10 years")
     ap.add_argument("--out-dir", default=r"D:\MIMIC\jepa_model")
     ap.add_argument("--variant", default="base", choices=VARIANTS,
                     help="how the context reaches Z: base (mean), concat_hist, z_transformer, hist_z")
