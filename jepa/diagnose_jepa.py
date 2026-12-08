@@ -189,28 +189,20 @@ def main():
 
     # 1b) how much of y is age: ridge regression of y on Fourier features of the expected target age (the same kind
     # of features as the encoder's age channel), fitted on half the pairs, scored on the other half
-    Y, A, YH = torch.cat(ys).double(), torch.cat(ages).double(), torch.cat(yhs).double()
-    periods = torch.logspace(0, np.log10(36500), 16, dtype=torch.float64)
-    Xa = torch.cat([torch.sin(2 * np.pi * A[:, None] / periods), torch.cos(2 * np.pi * A[:, None] / periods),
-                    torch.ones(len(A), 1, dtype=torch.float64)], 1)
-    g = torch.Generator().manual_seed(0)
-    perm = torch.randperm(len(Y), generator=g)
+    # numpy least squares (torch.linalg on the CPU hung on Windows)
+    Y, A, YH = torch.cat(ys).double().numpy(), torch.cat(ages).double().numpy(), torch.cat(yhs).double().numpy()
+    periods = np.logspace(0, np.log10(36500), 16)
+    Xa = np.concatenate([np.sin(2 * np.pi * A[:, None] / periods), np.cos(2 * np.pi * A[:, None] / periods),
+                         np.ones((len(A), 1))], 1)
+    perm = np.random.default_rng(0).permutation(len(Y))
     tr, te = perm[: len(Y) // 2], perm[len(Y) // 2:]
-    W = torch.linalg.solve(Xa[tr].T @ Xa[tr] + 1e-3 * torch.eye(Xa.shape[1], dtype=torch.float64), Xa[tr].T @ Y[tr])
-    age_fit = Xa[te] @ W
-    y_te = Y[te]
-    var_tot = ((y_te - Y[tr].mean(0)) ** 2).mean()
-    age_share = {"pairs_test": len(te),
-                 "r2_of_y_from_age": float(1 - ((age_fit - y_te) ** 2).mean() / var_tot),
-                 "r2_of_y_from_y_hat_linear": None}
-    # linear read-out of y from y_hat on the same split, for comparison
-    Xh = torch.cat([YH, torch.ones(len(YH), 1, dtype=torch.float64)], 1)
-    Wh = torch.linalg.solve(Xh[tr].T @ Xh[tr] + 1e-3 * torch.eye(Xh.shape[1], dtype=torch.float64), Xh[tr].T @ Y[tr])
-    age_share["r2_of_y_from_y_hat_linear"] = float(1 - ((Xh[te] @ Wh - y_te) ** 2).mean() / var_tot)
-    Xb = torch.cat([YH, Xa[:, :-1]], 1)
-    Xb = torch.cat([Xb, torch.ones(len(Xb), 1, dtype=torch.float64)], 1)
-    Wb = torch.linalg.solve(Xb[tr].T @ Xb[tr] + 1e-3 * torch.eye(Xb.shape[1], dtype=torch.float64), Xb[tr].T @ Y[tr])
-    age_share["r2_of_y_from_y_hat_plus_age"] = float(1 - ((Xb[te] @ Wb - y_te) ** 2).mean() / var_tot)
+    var_tot = ((Y[te] - Y[tr].mean(0)) ** 2).mean()
+    def r2(X):
+        W = np.linalg.lstsq(X[tr], Y[tr], rcond=None)[0]
+        return float(1 - ((X[te] @ W - Y[te]) ** 2).mean() / var_tot)
+    Xh = np.concatenate([YH, np.ones((len(YH), 1))], 1)
+    age_share = {"pairs_test": int(len(te)), "r2_of_y_from_age": r2(Xa), "r2_of_y_from_y_hat_linear": r2(Xh),
+                 "r2_of_y_from_y_hat_plus_age": r2(np.concatenate([YH, Xa], 1))}
     print("share of the target explained (R2):", {k: (round(v, 3) if isinstance(v, float) else v) for k, v in age_share.items()}, flush=True)
 
     # 2b) drift of c on the same contexts
