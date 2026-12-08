@@ -414,6 +414,37 @@ Example: I10 (hypertension) coded at stays 1, 2 and 3, N18.3 (CKD 3) first at st
 
 Checked on synthetic data (300 patients): first mention = a plain loop ([UNK] and other sources left out); every window holds a code and its target = its incident codes; y = direct per-day pooling of the teacher (0 difference), y_none elsewhere; one context alone = in a batch (4e-7); fold 1 draws exactly the odd patients; no-history batches keep the same windows; the encoder is unchanged after training, Z2 changes; overwrite, resume, wrong-fold and non-hist_z guards; maps = Z2 on each context alone (float16 rounding); `score.py` without a reference fold gives exactly the old metrics.
 
+### Diagnostics of the hist_z D3 code run and target v2 (2026-12-08)
+
+`jepa\diagnose_jepa.py` (no training) on the 50 fixed validation batches (6,200 pairs):
+
+| Check | Result | Reading |
+| --- | --- | --- |
+| Prediction vs "future = last 30 days" (teacher on the context) | loss 0.92 vs 1.26; JEPA better in 83 % of pairs, every gap | JEPA forecasts, it does not copy the present |
+| Retrieval of the own future among the batch (0.5 = chance) | y_hat 0.98; JEPA present 0.92; BERT present 0.66; age alone 0.998 | patient-specific, but age / identity suffice to recognise a patient |
+| Share of y explained (R2, held-out half) | age 0.046; y_hat (linear) 0.22 | age is a small part of y; 78 % of the future embedding is not predicted |
+| Drift from BERT | weights 5-6 %; c on the same contexts: CKA 0.20; 5 % neighbours shared with BERT c | the encoder moved: not undertrained |
+| Bedside readings out of the context too | 1.263 vs 1.264 | the context / target asymmetry does not matter |
+
+Conclusion: the target (mean of every event of the window) is dominated by the patient's background, which is predictable, while new
+pathology is a small and unpredictable part; MSE to it rewards average futures. The map query (delta 0, L 365) was ~0.4 % of the
+training pairs. `--target-age fixed | jitter` (target windows without the real age) exist but are not recommended: age is only 5 % of y.
+
+Target v2 (options of `train_jepa.py`, defaults unchanged):
+- `--target new_events`: the target holds only the patient's FIRST event of each concept in the window: diagnoses (ICD, ED),
+  drugs (prescriptions, pyxis, medrecon), ICD procedures, and labs the first time they fall in an outer bin (Q1, Q2, Q9, Q10;
+  concept token only). A window must hold an event to count; an observed window without a new event is "nothing new"
+  (a fixed vector). Check on 300 validation patients: 71 % of windows have a new event; target tokens: drugs 7.8k,
+  labs 4.5k, diagnoses 3.6k, procedures 0.3k. `new_event_tokens` = a plain loop on 200 patients (0 mismatches).
+- `--time-grid`: delta in {0, 7, 30, 90, 180, 365} days, L in {1, 3, 6, 12, 24} months (Z's L features extended to 720 days).
+- `--loss infonce`: y_hat must be closest (cosine / 0.1) to its own target among the batch's new-event targets and the
+  "nothing new" vector; other windows of the same patient are neither positive nor negative. Checked against a brute-force
+  computation. Validation logs `infonce`, `top1`, `retrieval`, per gap; best.pt = lowest validation infonce.
+
+```
+python train_jepa.py --init-run D:\MIMICert_model\D3_min50_code --variant hist_z --run-name JEPA_D3_hist_z_code_v2 --target new_events --time-grid --loss infonce --max-steps 30000
+```
+
 ## Code
 
 | File | Content |

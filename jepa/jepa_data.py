@@ -139,11 +139,59 @@ class JepaArrays:
         names = ["<pad>"] + meta["sources"]
         self.is_history = np.array([n in jcfg["history_sources"] for n in names])
         self.in_target = np.array([n not in jcfg["target_exclude"] and n != "<pad>" for n in names])
+        # target_mode new_events: sources of clinical events (diagnoses, drugs, procedures) and of labs, and the
+        # token ids of the outer quantile bins (a lab counts once, the first time it falls in one of them)
+        ne = jcfg.get("new_events", {})
+        events = set(ne.get("dx", [])) | set(ne.get("drug", [])) | set(ne.get("proc", []))
+        self.is_event = np.array([n in events for n in names])
+        self.is_lab = np.array([n in ne.get("lab", []) for n in names])
+        q_ids = meta.get("q_ids", [])
+        self.outer_q = np.array([q_ids[b - 1] for b in ne.get("lab_bins", []) if 0 < b <= len(q_ids)], np.int64)
 
 
 def log_uniform(rng, lo, hi):
     """A number of days between lo and hi, uniform on a log scale (log(1 + x))."""
     return float(np.expm1(rng.uniform(np.log1p(lo), np.log1p(hi))))
+
+
+def new_event_tokens(a, p):
+    """Target_mode new_events: the patient's FIRST clinical event of each concept, in time order.
+
+    Candidates: concept tokens of the event sources (diagnoses, drugs, procedures; [UNK] left out), and lab concept
+    tokens whose value falls in an outer quantile bin (the Q token right after the concept in the same event).
+    A candidate is new when its concept was never a candidate before in the patient's record (anywhere, the
+    context included). Labs enter as the concept token only: no Q, [VALUE] or unit.
+    Example: metformin on days 10 and 300 -> new on day 10 only; creatinine Q5 (day 3), Q9 (day 50), Q10 (day 90)
+    -> 'creatinine' new on day 50 only. Returns the token indices, their days and the first-mention flags."""
+    f = a.f
+    s, e = a.patient_ptr[p], a.patient_ptr[p + 1]
+    idx = np.arange(s, e)
+    tok, src, tt = np.asarray(f["tokens"][s:e]), np.asarray(f["source"][s:e]), np.asarray(f["ttype"][s:e])
+    concept = (tt == CODE) & (tok != a.unk_id)
+    cand = concept & a.is_event[src]
+    if len(a.outer_q) and a.is_lab.any():
+        nxt_tok = np.append(tok[1:], -1)
+        piece = np.asarray(f["piece"][s:e])
+        same_event = np.append(piece[1:] == piece[:-1], False)
+        cand |= concept & a.is_lab[src] & same_event & np.isin(nxt_tok, a.outer_q)
+    idx = idx[cand]
+    first = np.zeros(len(idx), bool)
+    if len(idx):
+        _, at = np.unique(tok[cand], return_index=True)
+        first[at] = True
+    return idx, np.asarray(f["age"][idx]), first
+
+
+def draw_window(rng, jcfg, max_delta):
+    """(delta, L) of one target. time_grid: delta from grid_delta_days (only values <= max_delta) and L from
+    grid_length_months x 30 days; else log-uniform draws as before."""
+    if jcfg.get("time_grid", False):
+        deltas = [d for d in jcfg["grid_delta_days"] if d <= max_delta]
+        if not deltas:
+            return None, None
+        return int(rng.choice(deltas)), 30 * int(rng.choice(jcfg["grid_length_months"]))
+    delta = int(log_uniform(rng, jcfg["delta_days"]["min"], max_delta))
+    return delta, max(1, int(log_uniform(rng, jcfg["length_days"]["min"], jcfg["length_days"]["max"])))
 
 
 def keep_whole_pieces(idx, piece, cap):
@@ -217,6 +265,10 @@ def build_sample(a, p, jcfg, caps, rng, use_history=True):
     t_day = int(age[t_idx])
     context = context_at(a, p, t_idx, jcfg, caps, use_history)
 
+    if jcfg.get("target_mode", "state") == "new_events":
+        targets = new_event_targets(a, p, jcfg, caps, rng, t_idx, t_day, last_day)
+        return {"context": context, "targets": targets} if targets else None
+
     # targets: events of (T + delta, T + delta + L], bedside readings excluded
     after = np.arange(t_idx + 1, e)
     after = after[a.in_target[source[after]]]
@@ -225,8 +277,9 @@ def build_sample(a, p, jcfg, caps, rng, use_history=True):
     for _ in range(jcfg["n_pairs"]):
         for _ in range(jcfg["max_pair_tries"]):
             max_delta = min(jcfg["delta_days"]["max"], last_day - t_day - 1)
-            delta = int(log_uniform(rng, jcfg["delta_days"]["min"], max_delta))
-            length = max(1, int(log_uniform(rng, jcfg["length_days"]["min"], jcfg["length_days"]["max"])))
+            delta, length = draw_window(rng, jcfg, max_delta)         # log draws, or the time grid
+            if delta is None:
+                break
             start, end = t_day + delta, t_day + delta + length
             idx = after[(after_days > start) & (after_days <= end)]
             if len(idx):
@@ -251,6 +304,37 @@ def build_sample(a, p, jcfg, caps, rng, use_history=True):
     if not targets:
         return None
     return {"context": context, "targets": targets}
+
+
+def new_event_targets(a, p, jcfg, caps, rng, t_idx, t_day, last_day):
+    """Targets of target_mode new_events: for each (delta, L) window, the new clinical events in it.
+
+    A window must be observed (at least one event of a target source in it, e.g. a visit, a lab); an unobserved
+    window is drawn again. An observed window without a new event gives has_new False ("nothing new").
+    Returns a list (possibly empty) of {idx, has_new, delta, length (observed)}."""
+    f = a.f
+    e = a.patient_ptr[p + 1]
+    after = np.arange(t_idx + 1, e)
+    after = after[a.in_target[np.asarray(f["source"][after])]]
+    after_days = np.asarray(f["age"][after])
+    ev_idx, ev_days, first = new_event_tokens(a, p)
+    targets = []
+    max_delta = min(jcfg["delta_days"]["max"], last_day - t_day - 1)
+    if max_delta < 0:
+        return targets
+    for _ in range(jcfg["n_pairs"]):
+        for _ in range(jcfg["max_pair_tries"]):
+            delta, length = draw_window(rng, jcfg, max_delta)
+            if delta is None:
+                break
+            start, end = t_day + delta, t_day + delta + length
+            if not ((after_days > start) & (after_days <= end)).any():
+                continue                                    # nothing observed in the window: draw again
+            idx = ev_idx[first & (ev_days > start) & (ev_days <= end)][:caps["target_cap"]]
+            targets.append({"idx": idx, "has_new": len(idx) > 0, "delta": delta,
+                            "length": min(length, last_day - start)})
+            break
+    return targets
 
 
 # ---- 3. packing -------------------------------------------------------------------------------------
@@ -367,6 +451,17 @@ class JepaBatches(torch.utils.data.IterableDataset):
         ctx, ctx_key = pack_contexts([s["context"] for s in samples], arrays, self.row_len, value_id,
                                      self.split_history)
         pairs = [(i, t) for i, s in enumerate(samples) for t in s["targets"]]
+        if self.jcfg.get("target_mode", "state") == "new_events":
+            with_new = [t for _, t in pairs if t["has_new"]]           # "nothing new" pairs go to no teacher
+            tgt, tgt_key = pack(with_new, arrays, self.row_len, value_id) if with_new else (None, None)
+            return {
+                "ctx": ctx, "ctx_key": ctx_key, "tgt": tgt, "tgt_key": tgt_key,
+                "has_new": torch.tensor([t["has_new"] for _, t in pairs], dtype=torch.bool),
+                "pair_ctx": torch.tensor([i for i, _ in pairs]),
+                "delta": torch.tensor([t["delta"] for _, t in pairs], dtype=torch.float32),
+                "length": torch.tensor([t["length"] for _, t in pairs], dtype=torch.float32),
+                "n_history": sum(int((s["context"]["segment"] == SEGMENT["history"]).sum()) for s in samples),
+            }
         tgt, tgt_key = pack([t for _, t in pairs], arrays, self.row_len, value_id)
         return {
             "ctx": ctx, "ctx_key": ctx_key,

@@ -21,6 +21,12 @@ Usage (PowerShell), from the jepa folder:
   python train_jepa.py --init-run D:\\MIMIC\\bert_model\\D2_min50 --variant z_transformer    # JEPA_D2_z_transformer
   python train_jepa.py --init-run D:\\MIMIC\\bert_model\\D3_min50 --variant hist_z           # JEPA_D3_hist_z
   tensorboard --logdir D:\\MIMIC\\jepa_model
+
+Target v2 (2026-12-08, see the config): --target new_events (only the patient's first event of each concept in
+the window: diagnoses, drugs, procedures, labs first in an outer bin; "nothing new" windows kept), --time-grid
+(delta and L from fixed grids, so the map query delta 0, L 12 months is a regular training case), --loss infonce
+(y_hat must be closest to its own target among the batch's targets and the "nothing new" vector).
+  python train_jepa.py --init-run D:\\MIMIC\\bert_model\\D3_min50_code --variant hist_z --run-name JEPA_D3_hist_z_code_v2 --target new_events --time-grid --loss infonce --max-steps 30000
 """
 import argparse
 import json
@@ -48,6 +54,10 @@ def parse_args():
     ap.add_argument("--config", default=str(HERE.parent / "config" / "jepa_config.yaml"))
     ap.add_argument("--trajectory-config", default=str(HERE.parent / "bert" / "trajectory_columns.yaml"))
     ap.add_argument("--recent-days", type=int, default=None, help="overrides recent_days of the config")
+    ap.add_argument("--target", choices=["state", "new_events"], default=None,
+                    help="overrides target_mode of the config")
+    ap.add_argument("--loss", choices=["mse", "infonce"], default=None, help="overrides loss of the config")
+    ap.add_argument("--time-grid", action="store_true", help="delta and L from the config's grids")
     ap.add_argument("--target-age", choices=["absolute", "fixed", "jitter"], default=None,
                     help="overrides target_age of the config: fixed = every target window starts at age 50; "
                          "jitter = each target window shifted by a random offset of up to +-10 years")
@@ -117,6 +127,110 @@ def losses(c, y, y_hat, jcfg):
     return total, pred, var_term, cov_term
 
 
+def none_vector(dim, seed):
+    """The fixed "nothing new" target: a random unit-scale vector, layer-normalised like y."""
+    g = torch.Generator().manual_seed(int(seed))
+    return F.layer_norm(torch.randn(dim, generator=g), (dim,))
+
+
+def forward_v2(student, teacher, predictor, batch, variant):
+    """c, y of the pairs with a new event (None if no pair has one), y_hat of every pair."""
+    c, inputs = context_inputs(variant, student(batch["ctx"]), batch["ctx"], batch["ctx_key"])
+    y = None
+    if batch["tgt"] is not None:
+        with torch.no_grad():
+            y = pool_target(teacher(batch["tgt"]), batch["tgt"], batch["tgt_key"])
+    y_hat = run_predictor(variant, predictor, c, inputs, batch["pair_ctx"], batch["delta"], batch["length"])
+    return c, y, y_hat.float()
+
+
+def infonce(y_hat, y, has_new, pair_ctx, none_vec, tau):
+    """Contrastive loss of target v2, per pair.
+
+    Candidates = the targets of the batch's pairs with a new event, plus the "nothing new" vector. The positive of a
+    pair is its own target (or "nothing new"); the other targets of the SAME context (other windows of the same
+    patient) are left out, neither positive nor negative. Returns the per-pair loss, the rank of the positive
+    (0 = top) and the number of candidates per pair."""
+    P = len(y_hat)
+    z = F.normalize(y_hat, dim=-1)
+    cand = F.normalize(none_vec, dim=-1)[None]
+    n_new = 0 if y is None else len(y)
+    if n_new:
+        cand = torch.cat([F.normalize(y.float(), dim=-1), cand], 0)
+    logits = z @ cand.T / tau                                  # P x (n_new + 1)
+    pos = torch.full((P,), n_new, dtype=torch.long, device=y_hat.device)
+    if n_new:
+        new_rows = torch.nonzero(has_new).squeeze(1)
+        pos[new_rows] = torch.arange(n_new, device=y_hat.device)
+        tgt_ctx = pair_ctx[new_rows]
+        same = pair_ctx[:, None] == tgt_ctx[None, :]
+        own = torch.zeros_like(same)
+        own[new_rows, torch.arange(n_new, device=y_hat.device)] = True
+        logits[:, :n_new] = logits[:, :n_new].masked_fill(same & ~own, float("-inf"))
+    loss = F.cross_entropy(logits, pos, reduction="none")
+    pos_logit = logits.gather(1, pos[:, None])
+    rank = (logits > pos_logit).sum(1)
+    n_cand = torch.isfinite(logits).sum(1)
+    return loss, rank, n_cand
+
+
+def losses_v2(c, y, y_hat, batch, jcfg, none_vec):
+    has_new = batch["has_new"]
+    if jcfg.get("loss", "mse") == "infonce":
+        pred, _, _ = infonce(y_hat, y, has_new, batch["pair_ctx"], none_vec, jcfg["infonce_tau"])
+    else:                                                      # mse to the own target or to "nothing new"
+        tgt = none_vec[None].expand_as(y_hat).clone()
+        if y is not None:
+            tgt[has_new] = y.float()
+        pred = ((y_hat - tgt) ** 2).mean(dim=-1)
+    var_term, cov_term = variance_covariance(c)
+    total = pred.mean() + jcfg["lambda_var"] * var_term + jcfg["lambda_cov"] * cov_term
+    return total, pred, var_term, cov_term
+
+
+@torch.no_grad()
+def evaluate_v2(student, teacher, predictor, val, val_no_history, jcfg, device, autocast, variant, none_vec):
+    """Target v2: contrastive loss, top-1 accuracy and rank of the own target (retrieval), split by
+    new-event / nothing-new pairs and by gap; the same loss without history. select = mean loss (lower = better)."""
+    student.eval()
+    rows = {"loss": [], "rank": [], "ncand": [], "has_new": [], "delta": []}
+    cs = []
+    for b in val:
+        b = to_device(b, device)
+        with autocast():
+            c, y, y_hat = forward_v2(student, teacher, predictor, b, variant)
+        loss, rank, ncand = infonce(y_hat, y, b["has_new"], b["pair_ctx"], none_vec, jcfg["infonce_tau"])
+        for k, v in zip(["loss", "rank", "ncand", "has_new", "delta"], [loss, rank, ncand, b["has_new"], b["delta"]]):
+            rows[k].append(v.float())
+        cs.append(c.float())
+    t = {k: torch.cat(v) for k, v in rows.items()}
+    new = t["has_new"] > 0
+    pct = 1 - t["rank"] / (t["ncand"] - 1).clamp(min=1)       # 1 = own target on top, 0.5 = chance
+    res = {"infonce": t["loss"].mean().item(), "top1": (t["rank"] == 0).float().mean().item(),
+           "retrieval": pct.mean().item(), "share_new": new.float().mean().item(),
+           "infonce_new": t["loss"][new].mean().item() if new.any() else float("nan"),
+           "top1_new": (t["rank"][new] == 0).float().mean().item() if new.any() else float("nan"),
+           "top1_nothing_new": (t["rank"][~new] == 0).float().mean().item() if (~new).any() else float("nan"),
+           "log_candidates": torch.log(t["ncand"]).mean().item()}
+    for name, lo, hi in [("<7d", 0, 7), ("7-90d", 7, 90), (">=90d", 90, 1e9)]:
+        m = (t["delta"] >= lo) & (t["delta"] < hi)
+        if m.any():
+            res[f"infonce_delta_{name}"] = t["loss"][m].mean().item()
+    c = torch.cat(cs)
+    res["std_c"] = c.std(0).mean().item()
+    res["rank_c"] = effective_rank(c)
+    no_hist = []
+    for b in val_no_history:
+        b = to_device(b, device)
+        with autocast():
+            _, y, y_hat = forward_v2(student, teacher, predictor, b, variant)
+        no_hist.append(infonce(y_hat, y, b["has_new"], b["pair_ctx"], none_vec, jcfg["infonce_tau"])[0])
+    res["infonce_no_history"] = torch.cat(no_hist).mean().item()
+    res["select"] = res["infonce"]
+    student.train()
+    return res
+
+
 @torch.no_grad()
 def evaluate(student, teacher, predictor, val, val_no_history, jcfg, device, autocast, variant):
     """Prediction loss against 'always the mean target', per gap range, spreads, rank, and without history."""
@@ -165,6 +279,15 @@ def main():
         jcfg["recent_days"] = args.recent_days
     if args.target_age is not None:
         jcfg["target_age"] = args.target_age
+    if args.target is not None:
+        jcfg["target_mode"] = args.target
+    if args.loss is not None:
+        jcfg["loss"] = args.loss
+    if args.time_grid:
+        jcfg["time_grid"] = True
+    if jcfg.get("time_grid", False):          # Z's time features must cover the longest grid window
+        jcfg["length_days"] = {**jcfg["length_days"], "max": max(jcfg["length_days"]["max"],
+                                                               30 * max(jcfg["grid_length_months"]))}
     device = torch.device(args.device)
 
     # 1) the BERT encoder decides the model (D1, D2, D3) and the vocabulary cut-off
@@ -180,7 +303,8 @@ def main():
         raise ValueError("vocabulary of the arrays and of the BERT encoder differ: check min_patients")
     print(f"init {model} (min_patients {min_patients}) from {args.init_run}; variant {args.variant}; "
           f"{meta['n_patients']['train']:,} train patients; recent_days {jcfg['recent_days']}; "
-          f"target_age {jcfg.get('target_age', 'absolute')}; "
+          f"target_age {jcfg.get('target_age', 'absolute')}; target {jcfg.get('target_mode', 'state')}; "
+          f"loss {jcfg.get('loss', 'mse')}; time_grid {jcfg.get('time_grid', False)}; "
           f"norm_y_hat {jcfg.get('norm_y_hat', False)}", flush=True)
     if args.prepare_only:
         return
@@ -217,6 +341,9 @@ def main():
         # a resumed run keeps its own y_hat normalisation (runs before 2026-12-03 have none)
         jcfg["norm_y_hat"] = bool(ck["config"]["jepa"].get("norm_y_hat", False))
         jcfg["target_age"] = ck["config"]["jepa"].get("target_age", "absolute")      # and its target age rule
+        for k, default in [("target_mode", "state"), ("loss", "mse"), ("time_grid", False)]:
+            jcfg[k] = ck["config"]["jepa"].get(k, default)
+        jcfg["length_days"] = ck["config"]["jepa"]["length_days"]
         predictor.norm_y_hat = jcfg["norm_y_hat"]
         student.load_state_dict(ck["student"])
         teacher.load_state_dict(ck["teacher"])
@@ -248,6 +375,8 @@ def main():
                         split_history=split)
     loader = torch.utils.data.DataLoader(train, batch_size=None, num_workers=args.num_workers,
                                          persistent_workers=args.num_workers > 0)
+    v2 = jcfg.get("target_mode", "state") == "new_events" or jcfg.get("loss", "mse") == "infonce"
+    none_vec = none_vector(dim, jcfg.get("none_seed", 0)).to(device)
     student.train()
     t0, logged, n_skipped = time.time(), {}, 0
     for batch in loader:
@@ -257,9 +386,16 @@ def main():
         for g in opt.param_groups:
             g["lr"] = g["base_lr"] * factor
         batch = to_device(batch, device)
-        with autocast():
-            c, y, y_hat = forward(student, teacher, predictor, batch, args.variant)
-        total, pred, var_term, cov_term = losses(c, y, y_hat, jcfg)
+        if v2:
+            with autocast():
+                c, y, y_hat = forward_v2(student, teacher, predictor, batch, args.variant)
+            total, pred, var_term, cov_term = losses_v2(c, y, y_hat, batch, jcfg, none_vec)
+            if y is None:
+                y = none_vec[None]
+        else:
+            with autocast():
+                c, y, y_hat = forward(student, teacher, predictor, batch, args.variant)
+            total, pred, var_term, cov_term = losses(c, y, y_hat, jcfg)
         opt.zero_grad(set_to_none=True)
         if not torch.isfinite(total):     # one bad batch must not turn every weight into NaN: skip it
             n_skipped += 1
@@ -293,18 +429,24 @@ def main():
 
         # 4) evaluation and checkpoints
         if step % args.eval_every == 0 or step == args.max_steps:
-            res = evaluate(student, teacher, predictor, val, val_no_history, jcfg, device, autocast, args.variant)
+            if v2:
+                res = evaluate_v2(student, teacher, predictor, val, val_no_history, jcfg, device, autocast,
+                                  args.variant, none_vec)
+            else:
+                res = evaluate(student, teacher, predictor, val, val_no_history, jcfg, device, autocast,
+                               args.variant)
             for k, v in res.items():
                 writer.add_scalar(f"val/{k}", v, step)
             print("  eval step {}: ".format(step) + "  ".join(f"{k} {v:.4f}" for k, v in sorted(res.items())),
                   flush=True)
-            if res["pred_ratio"] < best:          # the ratio is comparable across steps, the raw loss is not
-                best = res["pred_ratio"]
+            score = res.get("select", res.get("pred_ratio"))  # v2: validation infonce; else pred_ratio
+            if score < best:                  # the ratio is comparable across steps, the raw loss is not
+                best = score
                 save("best.pt")
             save("last.pt")
     save("last.pt")
     writer.close()
-    print(f"done: best validation pred_ratio {best:.4f}, run saved in {run_dir}", flush=True)
+    print(f"done: best validation {'infonce' if v2 else 'pred_ratio'} {best:.4f}, run saved in {run_dir}", flush=True)
 
 
 if __name__ == "__main__":
