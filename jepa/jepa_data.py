@@ -139,9 +139,9 @@ class JepaArrays:
         names = ["<pad>"] + meta["sources"]
         self.is_history = np.array([n in jcfg["history_sources"] for n in names])
         self.in_target = np.array([n not in jcfg["target_exclude"] and n != "<pad>" for n in names])
-        # target_mode new_events: sources of clinical events (diagnoses, drugs, procedures) and of labs, and the
-        # token ids of the outer quantile bins (a lab counts once, the first time it falls in one of them)
-        ne = jcfg.get("new_events", {})
+        # target_mode clinical / new_events: sources of clinical events (diagnoses, drugs, procedures); new_events
+        # also: labs and the token ids of the outer quantile bins (a lab counts once, the first time it is outer)
+        ne = jcfg.get("clinical_events", jcfg.get("new_events", {}))
         events = set(ne.get("dx", [])) | set(ne.get("drug", [])) | set(ne.get("proc", []))
         self.is_event = np.array([n in events for n in names])
         self.is_lab = np.array([n in ne.get("lab", []) for n in names])
@@ -270,8 +270,12 @@ def build_sample(a, p, jcfg, caps, rng, use_history=True):
         return {"context": context, "targets": targets} if targets else None
 
     # targets: events of (T + delta, T + delta + L], bedside readings excluded
+    # (target_mode clinical: only the diagnoses, drugs and procedures of the window, recurrent ones included)
     after = np.arange(t_idx + 1, e)
-    after = after[a.in_target[source[after]]]
+    if jcfg.get("target_mode", "state") == "clinical":
+        after = after[a.is_event[source[after]] & (np.asarray(f["tokens"][after]) != a.unk_id)]
+    else:
+        after = after[a.in_target[source[after]]]
     after_days = np.asarray(age[after])
     targets = []
     for _ in range(jcfg["n_pairs"]):

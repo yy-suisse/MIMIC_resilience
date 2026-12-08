@@ -22,11 +22,10 @@ Usage (PowerShell), from the jepa folder:
   python train_jepa.py --init-run D:\\MIMIC\\bert_model\\D3_min50 --variant hist_z           # JEPA_D3_hist_z
   tensorboard --logdir D:\\MIMIC\\jepa_model
 
-Target v2 (2026-12-08, see the config): --target new_events (only the patient's first event of each concept in
-the window: diagnoses, drugs, procedures, labs first in an outer bin; "nothing new" windows kept), --time-grid
-(delta and L from fixed grids, so the map query delta 0, L 12 months is a regular training case), --loss infonce
-(y_hat must be closest to its own target among the batch's targets and the "nothing new" vector).
-  python train_jepa.py --init-run D:\\MIMIC\\bert_model\\D3_min50_code --variant hist_z --run-name JEPA_D3_hist_z_code_v2 --target new_events --time-grid --loss infonce --max-steps 30000
+Target v2 (2026-12-08, see the config): --target clinical (only the diagnoses, drugs and procedures of the window,
+recurrent ones included; no labs, no bedside readings), --time-grid (delta and L drawn from discrete grids instead
+of continuous log draws), --loss infonce (y_hat must be closest to its own target among the batch's targets).
+  python train_jepa.py --init-run D:\\MIMIC\\bert_model\\D3_min50_code --variant hist_z --run-name JEPA_D3_hist_z_code_v2 --target clinical --time-grid --loss infonce --max-steps 30000
 """
 import argparse
 import json
@@ -54,7 +53,7 @@ def parse_args():
     ap.add_argument("--config", default=str(HERE.parent / "config" / "jepa_config.yaml"))
     ap.add_argument("--trajectory-config", default=str(HERE.parent / "bert" / "trajectory_columns.yaml"))
     ap.add_argument("--recent-days", type=int, default=None, help="overrides recent_days of the config")
-    ap.add_argument("--target", choices=["state", "new_events"], default=None,
+    ap.add_argument("--target", choices=["state", "clinical", "new_events"], default=None,
                     help="overrides target_mode of the config")
     ap.add_argument("--loss", choices=["mse", "infonce"], default=None, help="overrides loss of the config")
     ap.add_argument("--time-grid", action="store_true", help="delta and L from the config's grids")
@@ -153,12 +152,12 @@ def infonce(y_hat, y, has_new, pair_ctx, none_vec, tau):
     (0 = top) and the number of candidates per pair."""
     P = len(y_hat)
     z = F.normalize(y_hat, dim=-1)
-    cand = F.normalize(none_vec, dim=-1)[None]
     n_new = 0 if y is None else len(y)
-    if n_new:
-        cand = torch.cat([F.normalize(y.float(), dim=-1), cand], 0)
+    parts = ([F.normalize(y.float(), dim=-1)] if n_new else []) + \
+        ([F.normalize(none_vec, dim=-1)[None]] if none_vec is not None else [])
+    cand = torch.cat(parts, 0)
     logits = z @ cand.T / tau                                  # P x (n_new + 1)
-    pos = torch.full((P,), n_new, dtype=torch.long, device=y_hat.device)
+    pos = torch.full((P,), n_new, dtype=torch.long, device=y_hat.device)   # n_new = the "nothing new" column
     if n_new:
         new_rows = torch.nonzero(has_new).squeeze(1)
         pos[new_rows] = torch.arange(n_new, device=y_hat.device)
@@ -174,12 +173,17 @@ def infonce(y_hat, y, has_new, pair_ctx, none_vec, tau):
     return loss, rank, n_cand
 
 
+def has_new_of(batch, y_hat):
+    """Pairs with a target for the teacher: all of them unless target_mode new_events says otherwise."""
+    return batch.get("has_new", torch.ones(len(y_hat), dtype=torch.bool, device=y_hat.device))
+
+
 def losses_v2(c, y, y_hat, batch, jcfg, none_vec):
-    has_new = batch["has_new"]
+    has_new = has_new_of(batch, y_hat)
     if jcfg.get("loss", "mse") == "infonce":
         pred, _, _ = infonce(y_hat, y, has_new, batch["pair_ctx"], none_vec, jcfg["infonce_tau"])
     else:                                                      # mse to the own target or to "nothing new"
-        tgt = none_vec[None].expand_as(y_hat).clone()
+        tgt = (none_vec[None].expand_as(y_hat).clone() if none_vec is not None else torch.zeros_like(y_hat))
         if y is not None:
             tgt[has_new] = y.float()
         pred = ((y_hat - tgt) ** 2).mean(dim=-1)
@@ -199,8 +203,9 @@ def evaluate_v2(student, teacher, predictor, val, val_no_history, jcfg, device, 
         b = to_device(b, device)
         with autocast():
             c, y, y_hat = forward_v2(student, teacher, predictor, b, variant)
-        loss, rank, ncand = infonce(y_hat, y, b["has_new"], b["pair_ctx"], none_vec, jcfg["infonce_tau"])
-        for k, v in zip(["loss", "rank", "ncand", "has_new", "delta"], [loss, rank, ncand, b["has_new"], b["delta"]]):
+        hn = has_new_of(b, y_hat)
+        loss, rank, ncand = infonce(y_hat, y, hn, b["pair_ctx"], none_vec, jcfg["infonce_tau"])
+        for k, v in zip(["loss", "rank", "ncand", "has_new", "delta"], [loss, rank, ncand, hn, b["delta"]]):
             rows[k].append(v.float())
         cs.append(c.float())
     t = {k: torch.cat(v) for k, v in rows.items()}
@@ -224,7 +229,7 @@ def evaluate_v2(student, teacher, predictor, val, val_no_history, jcfg, device, 
         b = to_device(b, device)
         with autocast():
             _, y, y_hat = forward_v2(student, teacher, predictor, b, variant)
-        no_hist.append(infonce(y_hat, y, b["has_new"], b["pair_ctx"], none_vec, jcfg["infonce_tau"])[0])
+        no_hist.append(infonce(y_hat, y, has_new_of(b, y_hat), b["pair_ctx"], none_vec, jcfg["infonce_tau"])[0])
     res["infonce_no_history"] = torch.cat(no_hist).mean().item()
     res["select"] = res["infonce"]
     student.train()
@@ -376,7 +381,8 @@ def main():
     loader = torch.utils.data.DataLoader(train, batch_size=None, num_workers=args.num_workers,
                                          persistent_workers=args.num_workers > 0)
     v2 = jcfg.get("target_mode", "state") == "new_events" or jcfg.get("loss", "mse") == "infonce"
-    none_vec = none_vector(dim, jcfg.get("none_seed", 0)).to(device)
+    none_vec = (none_vector(dim, jcfg.get("none_seed", 0)).to(device)
+                if jcfg.get("target_mode", "state") == "new_events" else None)   # only new_events has "nothing new"
     student.train()
     t0, logged, n_skipped = time.time(), {}, 0
     for batch in loader:
@@ -391,7 +397,7 @@ def main():
                 c, y, y_hat = forward_v2(student, teacher, predictor, batch, args.variant)
             total, pred, var_term, cov_term = losses_v2(c, y, y_hat, batch, jcfg, none_vec)
             if y is None:
-                y = none_vec[None]
+                y = torch.zeros(1, y_hat.shape[-1], device=device)
         else:
             with autocast():
                 c, y, y_hat = forward(student, teacher, predictor, batch, args.variant)
