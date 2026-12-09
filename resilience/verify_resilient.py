@@ -1,0 +1,201 @@
+"""Checks 6 and 7 of the artifact tab "Verification of the mapping", on the confirmed resilient patients of check 5.
+
+Groups (one map, one disease; validation and test points pooled; r at H = 365, top 5 % cut per split as in
+verify_map.py; one point per patient, its first qualifying point; only patients alive and followed to T + 1095):
+  R  confirmed resilient     top 5 % of r, X-free at 1 year and still X-free at 3 years
+  C  high-r converters       top 5 % of r, X-free at 1 year, first X in (T + 365, T + 1095]
+  P  high-r positives        top 5 % of r, first X in (T, T + 365]
+  L  low-r X-free            rest of r, X-free at 1 year and at 3 years (reference)
+
+Check 6  outcomes in (T, T + 1095]: admissions, ED visits without admission, ICU stays (count and share with at
+         least one); crude, and standardised to R's age (5 bands) and sex mix. Death cannot be compared: R and L
+         are alive at 3 years by definition, so all groups are restricted to survivors.
+Check 7  protective / risk factors: ICD diagnosis categories (3 characters, per ICD version) and drugs (first word
+         of the name, prescriptions and ED home medications) recorded at or before T. R vs C + P (same high r,
+         X within 3 years): share in each group, odds ratio (Haldane), Fisher p, Benjamini-Hochberg q.
+         Only features present in at least 20 patients of the two groups; aggregates only.
+
+Outputs: <out>/resilience/verify/<embedding>_<map>_outcomes.csv and _factors.csv.
+Usage (PowerShell, MIMIC_OUT set):  python verify_resilient.py --embedding JEPA_D3_hist_z_code --map c_ctr
+"""
+import argparse
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+from scipy.stats import fisher_exact
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "bert"))
+from bert_data import load_yaml  # noqa: E402
+from build_labels import load_sources, on_clock, read_raw, day_of  # noqa: E402
+from score import patient_weights  # noqa: E402
+from verify_map import XFREE, late_labels, prevalence_of, weighted_cut  # noqa: E402
+
+LATE_END = 1095
+GROUPS = ["R", "C", "P", "L"]
+MIN_PATIENTS = 20
+
+
+def groups_of(dis, lab365, late, pts, r_all):
+    """Point-level group labels (or None) for one disease; first qualifying point per patient."""
+    split, patient, T = pts["split"].to_numpy(), pts["subject_id"].to_numpy(), pts["T_day"].to_numpy()
+    s365 = lab365["status"].to_numpy()
+    sl = late["status"].to_numpy()
+    grp = np.full(pts.height, "", dtype=object)
+    for sp in ["val", "test"]:
+        m = split == sp
+        ev = m & np.isin(s365, ["positive"] + XFREE)
+        cut = weighted_cut(r_all[ev], patient_weights(patient[ev]), 0.05)
+        hi = m & (r_all >= cut)
+        lo = m & (r_all < cut)
+        xfree1 = np.isin(s365, XFREE)
+        grp[hi & xfree1 & np.isin(sl, XFREE)] = "R"
+        grp[hi & xfree1 & (sl == "positive")] = "C"
+        grp[hi & (s365 == "positive")] = "P"
+        grp[lo & xfree1 & np.isin(sl, XFREE)] = "L"
+    df = pl.DataFrame({"point_id": pts["point_id"], "subject_id": patient, "T": T, "grp": grp.astype(str),
+                       "age": pts["age_years"], "gender": pts["gender"]}).filter(pl.col("grp") != "")
+    return df.sort("T").unique("subject_id", keep="first").with_columns(disease=pl.lit(dis))
+
+
+def counts_in_window(df, events, name):
+    """Number of events (subject_id, day) in (T, T + 1095] per row of df."""
+    j = (df.select("point_id", "subject_id", "T").join(events, on="subject_id", how="inner")
+           .filter((pl.col("day") > pl.col("T")) & (pl.col("day") <= pl.col("T") + LATE_END))
+           .group_by("point_id").agg(pl.len().alias(name)))
+    return df.join(j, on="point_id", how="left").with_columns(pl.col(name).fill_null(0))
+
+
+def standardised(df, col, ref):
+    """Mean of col standardised to the age-band x sex mix of the reference rows."""
+    bands = lambda d: d.with_columns(band=pl.col("age").cut([40, 55, 65, 75]).cast(pl.String))  # noqa: E731
+    d, rf = bands(df), bands(ref)
+    w = rf.group_by("band", "gender").len().with_columns(w=pl.col("len") / pl.col("len").sum())
+    m = d.group_by("band", "gender").agg(pl.col(col).mean().alias("m"))
+    j = w.join(m, on=["band", "gender"], how="left")
+    if j["m"].null_count():
+        j = j.drop_nulls("m").with_columns(w=pl.col("w") / pl.col("w").sum())
+    return float((j["w"] * j["m"]).sum())
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--embedding", required=True)
+    ap.add_argument("--map", default="c_ctr")
+    ap.add_argument("--trajectory-config", default=str(HERE.parent / "bert" / "trajectory_columns.yaml"))
+    ap.add_argument("--config", default=str(HERE.parent / "config" / "resilience_config.yaml"))
+    args = ap.parse_args()
+    tcfg, rcfg = load_yaml(args.trajectory_config), load_yaml(args.config)
+    out = Path(tcfg["paths"]["out"])
+    res_dir = out / rcfg["out_dir"]
+    pts = pl.read_parquet(res_dir / "points.parquet").sort("point_id")
+    labels = pl.read_parquet(res_dir / "labels.parquet").filter((pl.col("horizon") == 365) & (pl.col("gap") == 0))
+    scores = pl.read_parquet(res_dir / "scores" / args.embedding / args.map / "scores.parquet").filter(pl.col("horizon") == 365)
+    late = late_labels(out, rcfg, res_dir, pts)
+    t0 = time.time()
+    src = load_sources(out, rcfg, list(rcfg["diseases"]))
+    survive = (pts.select("point_id", "subject_id", pl.col("T_day").alias("T"))
+                  .join(src["death_day"], on="subject_id", how="left").join(src["last_visit"], on="subject_id", how="left")
+                  .filter(((pl.col("death_day") > pl.col("T") + LATE_END) | pl.col("death_day").is_null())
+                          & (pl.col("last_visit") >= pl.col("T") + LATE_END))["point_id"])
+
+    # outcome events: admissions, ED visits without admission, ICU stays (day since birth)
+    eps = src["episodes"]
+    adm = eps.filter(pl.col("kind") == "admission").select("subject_id", pl.col("start_day").cast(pl.Int64).alias("day"))
+    ed = eps.filter(pl.col("kind") == "ed_only").select("subject_id", pl.col("start_day").cast(pl.Int64).alias("day"))
+    raw_icu = Path(rcfg["raw"]["hosp"]).parent / "icu" / "icustays.csv.gz"
+    patients = read_raw(Path(rcfg["raw"]["hosp"]) / "patients.csv.gz", ["subject_id", "anchor_age", "anchor_year"])
+    icu = (on_clock(read_raw(raw_icu, ["subject_id", "intime"], times=("intime",)), patients, "intime")
+             .select("subject_id", day_of(pl.col("time")).cast(pl.Int64).alias("day")).collect())
+
+    # factors before T: ICD 3-character categories and drug first words
+    titles = (read_raw(Path(rcfg["raw"]["hosp"]) / "d_icd_diagnoses.csv.gz", ["icd_code", "icd_version", "long_title"])
+                .collect().with_columns(pl.col("icd_version").cast(pl.Int64)))
+    dx = src["dx"].select("subject_id", pl.col("day").cast(pl.Int64),
+                          (pl.lit("ICD") + pl.col("icd_version").cast(pl.String) + " " + pl.col("icd_code").str.slice(0, 3)).alias("feature"))
+    drugs = (src["drugs"].select("subject_id", day_of(pl.col("time")).cast(pl.Int64).alias("day"),
+                                 (pl.lit("drug ") + pl.col("drug").str.extract(r"^([a-z][a-z\-]+)", 1)).alias("feature"))
+               .drop_nulls("feature"))
+    feats = pl.concat([dx, drugs])
+    cat_title = {}                    # the category's own title, else the title of its shortest code
+    for c, v, t in (titles.with_columns(n=pl.col("icd_code").str.len_chars()).sort("n")
+                          .select("icd_code", "icd_version", "long_title").iter_rows()):
+        cat_title.setdefault(f"ICD{v} {c[:3]}", t)
+    print(f"sources ready ({time.time() - t0:.0f}s)", flush=True)
+
+    out_rows, fac_rows = [], []
+    for dis, lab in labels.group_by("disease", maintain_order=True):
+        dis = dis[0]
+        lab = lab.sort("point_id")
+        sc = scores.filter(pl.col("disease") == dis)
+        r = np.full(pts.height, np.nan)
+        r[sc["point_id"].to_numpy()] = sc["r"].to_numpy()
+        r = np.where(np.isnan(r), prevalence_of(lab, pts), r)
+        lt = late.filter(pl.col("disease") == dis).sort("point_id")
+        g = groups_of(dis, lab, lt, pts, r).filter(pl.col("point_id").is_in(survive.implode()))
+        g = counts_in_window(g, adm, "admissions")
+        g = counts_in_window(g, ed, "ed_visits")
+        g = counts_in_window(g, icu, "icu_stays")
+        g = g.with_columns(any_adm=(pl.col("admissions") > 0).cast(pl.Float64), any_icu=(pl.col("icu_stays") > 0).cast(pl.Float64))
+        ref = g.filter(pl.col("grp") == "R")
+        for k in GROUPS:
+            x = g.filter(pl.col("grp") == k)
+            if x.height == 0:
+                continue
+            row = {"embedding": args.embedding, "map": args.map, "disease": dis, "group": k, "patients": x.height,
+                   "age_mean": float(x["age"].mean()), "female_share": float((x["gender"] == "female").mean())}
+            for c in ["admissions", "ed_visits", "icu_stays", "any_adm", "any_icu"]:
+                row[c] = float(x[c].mean())
+                row[c + "_std"] = standardised(x, c, ref) if ref.height else np.nan
+            out_rows.append(row)
+
+        # factors: R vs C + P
+        a = g.filter(pl.col("grp") == "R").select("subject_id", "T")
+        b = g.filter(pl.col("grp").is_in(["C", "P"])).select("subject_id", "T")
+        if a.height < MIN_PATIENTS or b.height < MIN_PATIENTS:
+            continue
+        def present(grp):
+            return (grp.join(feats, on="subject_id", how="inner").filter(pl.col("day") <= pl.col("T"))
+                       .select("subject_id", "feature").unique().group_by("feature").len())
+        pa, pb = present(a), present(b)
+        f = (pa.rename({"len": "n_res"}).join(pb.rename({"len": "n_conv"}), on="feature", how="full", coalesce=True)
+               .with_columns(pl.col("n_res", "n_conv").fill_null(0))
+               .filter(pl.col("n_res") + pl.col("n_conv") >= MIN_PATIENTS))
+        na, nb = a.height, b.height
+        rows = []
+        for feat, x1, x2 in f.select("feature", "n_res", "n_conv").iter_rows():
+            orr = ((x1 + 0.5) * (nb - x2 + 0.5)) / ((na - x1 + 0.5) * (x2 + 0.5))
+            p = fisher_exact([[x1, na - x1], [x2, nb - x2]])[1]
+            rows.append((feat, x1 / na, x2 / nb, orr, p))
+        if not rows:
+            continue
+        ps = np.array([x[4] for x in rows])
+        order = np.argsort(ps)
+        q = np.empty_like(ps)
+        q[order] = np.minimum.accumulate((ps[order] * len(ps) / np.arange(1, len(ps) + 1))[::-1])[::-1]
+        for (feat, s1, s2, orr, p), qq in zip(rows, q):
+            fac_rows.append({"embedding": args.embedding, "map": args.map, "disease": dis, "feature": feat,
+                             "title": cat_title.get(feat, ""), "share_resilient": s1, "share_converted": s2,
+                             "odds_ratio": orr, "p": p, "q_bh": float(min(qq, 1.0)), "n_resilient": na, "n_converted": nb})
+        print(f"{dis}: R {na}, C+P {nb}, {len(rows)} features ({time.time() - t0:.0f}s)", flush=True)
+
+    base = res_dir / "verify" / f"{args.embedding}_{args.map}"
+    outc = pl.DataFrame(out_rows)
+    outc.write_csv(f"{base}_outcomes.csv")
+    fac = pl.DataFrame(fac_rows)
+    fac.write_csv(f"{base}_factors.csv")
+    with pl.Config(tbl_rows=80, tbl_width_chars=230, tbl_cols=14):
+        print(outc.select("disease", "group", "patients", "age_mean", "female_share", "admissions_std", "ed_visits_std",
+                          "icu_stays_std", "any_icu_std").with_columns(pl.selectors.float().round(3)))
+        top = (fac.filter(pl.col("q_bh") < 0.05).sort("disease", "odds_ratio", descending=[False, True])
+                  .group_by("disease", maintain_order=True).head(6))
+        print(top.select("disease", "feature", "title", "share_resilient", "share_converted", "odds_ratio", "q_bh")
+                 .with_columns(pl.selectors.float().round(3)))
+    print(f"written {base}_outcomes.csv and _factors.csv")
+
+
+if __name__ == "__main__":
+    main()
