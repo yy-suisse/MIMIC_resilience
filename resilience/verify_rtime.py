@@ -2,7 +2,8 @@
 
 For each patient of a group (confirmed resilient R, high r with X in years 2-3 C, high r with X in year 1 P), the
 index point is its first qualifying point at T. Its later landmarks T' in (T, T + 1095] get their own r (H = 365,
-same map). Per time bin after T: number of points and patients, patient-weighted median of r / pi, and the share of
+same map); for C and P only the landmarks before their own first X (after it r is no longer a risk of a new X).
+Per time bin after T: number of points and patients, patient-weighted median of r / pi, and the share of
 later points still in the top 5 % of r (same cut as the index point's split). r of a later point is scored like any
 point (its neighbours' outcomes), whatever the patient's own status at T'.
 
@@ -19,7 +20,7 @@ import polars as pl
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "bert"))
 from bert_data import load_yaml  # noqa: E402
-from build_labels import load_sources  # noqa: E402
+from build_labels import disease_events, load_sources  # noqa: E402
 from score import patient_weights  # noqa: E402
 from verify_map import XFREE, late_labels, prevalence_of, weighted_cut  # noqa: E402
 from verify_resilient import LATE_END, groups_of  # noqa: E402
@@ -74,6 +75,11 @@ def main():
                    .join(pts.select("point_id", "subject_id", "T_day", "split"), on="subject_id")
                    .with_columns(dt=pl.col("T_day") - pl.col("T0"))
                    .filter((pl.col("dt") >= 0) & (pl.col("dt") <= LATE_END)))
+        # converters (C, P): keep only their visits before their own first X, so r is still a risk of a NEW X
+        ev = disease_events(src, dis, rcfg["diseases"][dis], rcfg["thresholds"])
+        onset = ev["onsets"].group_by("subject_id").agg(pl.col("day").min().alias("onset"))
+        later = (later.join(onset, on="subject_id", how="left")
+                      .filter((pl.col("grp") == "R") | (pl.col("T_day") < pl.col("onset"))))
         pid = later["point_id"].to_numpy()
         later = later.with_columns(rr=pl.Series(r[pid] / pi),
                                    above=pl.Series(r[pid] >= np.array([cuts[s] for s in later["split"].to_list()])))
