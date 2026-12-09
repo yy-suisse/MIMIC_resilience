@@ -11,7 +11,8 @@ Check 6  outcomes in (T, T + 1095]: admissions, ED visits without admission, ICU
          least one); crude, and standardised to R's age (5 bands) and sex mix. Death cannot be compared: R and L
          are alive at 3 years by definition, so all groups are restricted to survivors.
 Check 7  protective / risk factors: ICD diagnosis categories (3 characters, per ICD version) and drugs (first word
-         of the name, prescriptions and ED home medications) recorded at or before T. R vs C + P (same high r,
+         of the name, prescriptions and ED home medications) recorded at or before T, and labs: the last result of
+         each lab at or before T in its top two (high) or bottom two (low) quantile bins. R vs C + P (same high r,
          X within 3 years) and R vs the general cohort (validation / test patients not prevalent at T, alive and
          followed to 3 years, first point; R included): share in each group, odds ratio (Haldane), Fisher p, Benjamini-Hochberg q.
          Only features present in at least 20 patients of the two groups; aggregates only.
@@ -82,12 +83,23 @@ def standardised(df, col, ref):
     return float((j["w"] * j["m"]).sum())
 
 
+def present_features(grp, feats):
+    """Patients per feature among grp (subject_id, T): diagnoses and drugs ever at or before T; labs: the last result
+    of each lab at or before T, as 'lab <label> high' / 'low' (normal results give no feature)."""
+    codes, labs = feats
+    c = (grp.join(codes, on="subject_id", how="inner").filter(pl.col("day") <= pl.col("T"))
+            .select("subject_id", "feature").unique())
+    l = (grp.join(labs, on="subject_id", how="inner").filter(pl.col("day") <= pl.col("T"))
+            .sort("day").group_by("subject_id", "label").agg(pl.col("level").last())
+            .filter(pl.col("level") != "normal")
+            .select("subject_id", (pl.lit("lab ") + pl.col("label") + " " + pl.col("level")).alias("feature")))
+    return pl.concat([c, l]).group_by("feature").len()
+
+
 def compare(a, b, feats):
     """Features present at or before T: shares in a and b, Haldane odds ratio, Fisher p, BH q (all features with at
     least MIN_PATIENTS patients in a + b)."""
-    def present(grp):
-        return (grp.join(feats, on="subject_id", how="inner").filter(pl.col("day") <= pl.col("T"))
-                   .select("subject_id", "feature").unique().group_by("feature").len())
+    present = lambda grp: present_features(grp, feats)  # noqa: E731
     f = (present(a).rename({"len": "x1"}).join(present(b).rename({"len": "x2"}), on="feature", how="full", coalesce=True)
            .with_columns(pl.col("x1", "x2").fill_null(0)).filter(pl.col("x1") + pl.col("x2") >= MIN_PATIENTS))
     na, nb = a.height, b.height
@@ -109,9 +121,7 @@ def compare(a, b, feats):
 def three_way(res, diag, cohort, feats):
     """Per feature: share in the general cohort, the diagnosed and the confirmed resilient; odds ratios of the
     diagnosed and of the resilient against the cohort, and of the resilient against the diagnosed (BH q)."""
-    def present(grp):
-        return (grp.join(feats, on="subject_id", how="inner").filter(pl.col("day") <= pl.col("T"))
-                   .select("subject_id", "feature").unique().group_by("feature").len())
+    present = lambda grp: present_features(grp, feats)  # noqa: E731
     f = (present(cohort).rename({"len": "xc"})
            .join(present(diag).rename({"len": "xd"}), on="feature", how="full", coalesce=True)
            .join(present(res).rename({"len": "xr"}), on="feature", how="full", coalesce=True)
@@ -134,6 +144,37 @@ def three_way(res, diag, cohort, feats):
             r["q_resilient_vs_diagnosed"] = float(min(qq, 1.0))
             del r["p"]
     return rows
+
+
+def lab_results(out, res_dir, pts):
+    """Lab results of the validation / test patients: subject_id, day, label, quantile bin (cached). Read row group
+    by row group from events_binned.parquet (too large to scan at once)."""
+    path = res_dir / "verify" / "labs_valtest.parquet"
+    if path.exists():
+        return pl.read_parquet(path)
+    import pyarrow.parquet as pq
+    subjects = pl.Series(pts.filter(pl.col("split").is_in(["val", "test"]))["subject_id"].unique())
+    f = pq.ParquetFile(out / "events_binned.parquet")
+    parts = []
+    for i in range(f.metadata.num_row_groups):
+        t = pl.from_arrow(f.read_row_group(i, columns=["subject_id", "days_since_birth", "source", "label", "quantile_bin"]))
+        t = t.filter((pl.col("source") == "labevents") & pl.col("quantile_bin").is_in(["Q1", "Q2", "Q9", "Q10", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8"])
+                     & pl.col("subject_id").is_in(subjects.implode()))
+        if t.height:
+            parts.append(t.select("subject_id", pl.col("days_since_birth").alias("day"), "label", "quantile_bin"))
+        if i % 500 == 0:
+            print(f"  labs: row group {i} / {f.metadata.num_row_groups}", flush=True)
+    labs = pl.concat(parts)
+    labs.write_parquet(path)
+    return labs
+
+
+def lab_features(labs):
+    """Feature rows (subject_id, day, feature) with the day of each result; at use the LAST result at or before T
+    decides: 'lab <label> high' (Q9-Q10) or 'lab <label> low' (Q1-Q2)."""
+    return labs.with_columns(
+        level=pl.when(pl.col("quantile_bin").is_in(["Q9", "Q10"])).then(pl.lit("high"))
+                .when(pl.col("quantile_bin").is_in(["Q1", "Q2"])).then(pl.lit("low")).otherwise(pl.lit("normal")))
 
 
 def main():
@@ -174,7 +215,7 @@ def main():
     drugs = (src["drugs"].select("subject_id", day_of(pl.col("time")).cast(pl.Int64).alias("day"),
                                  (pl.lit("drug ") + pl.col("drug").str.extract(r"^([a-z][a-z\-]+)", 1)).alias("feature"))
                .drop_nulls("feature"))
-    feats = pl.concat([dx, drugs])
+    feats = (pl.concat([dx, drugs]), lab_features(lab_results(out, res_dir, pts)))
     cat_title = {}                    # the category's own title, else the title of its shortest code
     for c, v, t in (titles.with_columns(n=pl.col("icd_code").str.len_chars()).sort("n")
                           .select("icd_code", "icd_version", "long_title").iter_rows()):
