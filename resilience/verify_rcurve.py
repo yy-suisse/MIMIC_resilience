@@ -5,7 +5,7 @@ first X is placed on a time axis counted backwards from it (days before diagnosi
 Non-cases: patients never with X (and never excluded), matched to the cases on sex and age band at the first
 landmark (5-year bands), 2 per case; each gets a pseudo-diagnosis date = its first landmark + the case's
 (first X - first landmark), kept only if the control is still followed then (last visit at or after it).
-Per time bin: patients, patient-weighted median and quartiles of r / pi, share of landmarks in the top 5 % of r.
+Per time bin: patients, patient-weighted mean (with standard error), median and quartiles of r / pi, share of landmarks in the top 5 % of r.
 
 Output: <out>/resilience/verify/<embedding>_<map>_rcurve.csv (aggregates; bins with fewer than 20 patients left out).
 Usage (PowerShell, MIMIC_OUT set):  python verify_rcurve.py --embedding JEPA_D3_hist_z_code --map c_ctr
@@ -109,7 +109,9 @@ def main():
                 rows.append({"embedding": args.embedding, "map": args.map, "disease": dis, "group": gname, "bin": name,
                              "bin_mid": (lo + hi) / 2, "patients": b["subject_id"].n_unique(), "points": b.height,
                              "group_patients": g.height, "q25": wquant(v, w, 0.25), "median": wquant(v, w, 0.5),
-                             "q75": wquant(v, w, 0.75), "share_top5": float((w * b["top"].to_numpy()).sum() / w.sum())})
+                             "q75": wquant(v, w, 0.75), "mean": float((w * v).sum() / w.sum()),
+                             "se": float(np.sqrt((w * (v - (w * v).sum() / w.sum()) ** 2).sum() / w.sum() / b["subject_id"].n_unique())),
+                             "share_top5": float((w * b["top"].to_numpy()).sum() / w.sum())})
         print(f"{dis}: cases {cases.height}, matched non-cases {groups['non-cases'].height if groups['non-cases'] is not None else 0}", flush=True)
     df = pl.DataFrame(rows)
     path = res_dir / "verify" / f"{args.embedding}_{args.map}_rcurve.csv"
