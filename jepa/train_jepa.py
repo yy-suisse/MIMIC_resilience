@@ -26,7 +26,7 @@ Target v2 (2026-12-08, see the config): --target clinical (only the diagnoses, d
 recurrent ones included; no labs, no bedside readings), --time-grid (delta and L drawn from discrete grids instead
 of continuous log draws), --loss infonce (y_hat must be closest to its own target among the batch's targets).
   python train_jepa.py --init-run D:\\MIMIC\\bert_model\\D3_min50_code --variant hist_z --run-name JEPA_D3_hist_z_cs_code --target clinical --time-grid --max-steps 60000   # hist_z-CS
-  python train_jepa.py --init-run D:\MIMIC\bert_model\D3_min50_code --variant hist_z --run-name JEPA_D3_hist_z_tg_code --time-grid --max-steps 60000   # hist_z-TG (hist_z target, time grid)
+  python train_jepa.py --init-run D:\\MIMIC\\bert_model\\D3_min50_code --variant hist_z --run-name JEPA_D3_hist_z_tg_code --time-grid --max-steps 60000   # hist_z-TG (hist_z target, time grid)
 """
 import argparse
 import json
