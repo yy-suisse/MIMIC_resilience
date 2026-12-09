@@ -12,7 +12,8 @@ Check 6  outcomes in (T, T + 1095]: admissions, ED visits without admission, ICU
          are alive at 3 years by definition, so all groups are restricted to survivors.
 Check 7  protective / risk factors: ICD diagnosis categories (3 characters, per ICD version) and drugs (first word
          of the name, prescriptions and ED home medications) recorded at or before T. R vs C + P (same high r,
-         X within 3 years): share in each group, odds ratio (Haldane), Fisher p, Benjamini-Hochberg q.
+         X within 3 years) and R vs the general cohort (validation / test patients not prevalent at T, alive and
+         followed to 3 years, first point; R included): share in each group, odds ratio (Haldane), Fisher p, Benjamini-Hochberg q.
          Only features present in at least 20 patients of the two groups; aggregates only.
 
 Outputs: <out>/resilience/verify/<embedding>_<map>_outcomes.csv and _factors.csv.
@@ -79,6 +80,30 @@ def standardised(df, col, ref):
     if j["m"].null_count():
         j = j.drop_nulls("m").with_columns(w=pl.col("w") / pl.col("w").sum())
     return float((j["w"] * j["m"]).sum())
+
+
+def compare(a, b, feats):
+    """Features present at or before T: shares in a and b, Haldane odds ratio, Fisher p, BH q (all features with at
+    least MIN_PATIENTS patients in a + b)."""
+    def present(grp):
+        return (grp.join(feats, on="subject_id", how="inner").filter(pl.col("day") <= pl.col("T"))
+                   .select("subject_id", "feature").unique().group_by("feature").len())
+    f = (present(a).rename({"len": "x1"}).join(present(b).rename({"len": "x2"}), on="feature", how="full", coalesce=True)
+           .with_columns(pl.col("x1", "x2").fill_null(0)).filter(pl.col("x1") + pl.col("x2") >= MIN_PATIENTS))
+    na, nb = a.height, b.height
+    rows = []
+    for feat, x1, x2 in f.select("feature", "x1", "x2").iter_rows():
+        orr = ((x1 + 0.5) * (nb - x2 + 0.5)) / ((na - x1 + 0.5) * (x2 + 0.5))
+        rows.append({"feature": feat, "share_resilient": x1 / na, "share_other": x2 / nb, "odds_ratio": orr,
+                     "p": fisher_exact([[x1, na - x1], [x2, nb - x2]])[1], "n_resilient": na, "n_other": nb})
+    if rows:
+        ps = np.array([r["p"] for r in rows])
+        order = np.argsort(ps)
+        q = np.empty_like(ps)
+        q[order] = np.minimum.accumulate((ps[order] * len(ps) / np.arange(1, len(ps) + 1))[::-1])[::-1]
+        for r, qq in zip(rows, q):
+            r["q_bh"] = float(min(qq, 1.0))
+    return rows
 
 
 def main():
@@ -152,35 +177,22 @@ def main():
                 row[c + "_std"] = standardised(x, c, ref) if ref.height else np.nan
             out_rows.append(row)
 
-        # factors: R vs C + P
+        # factors: R vs C + P (high r, X within 3 years) and R vs the general cohort of the same splits (every
+        # validation / test patient not prevalent at T, alive and followed to 3 years; R included)
         a = g.filter(pl.col("grp") == "R").select("subject_id", "T")
         b = g.filter(pl.col("grp").is_in(["C", "P"])).select("subject_id", "T")
-        if a.height < MIN_PATIENTS or b.height < MIN_PATIENTS:
-            continue
-        def present(grp):
-            return (grp.join(feats, on="subject_id", how="inner").filter(pl.col("day") <= pl.col("T"))
-                       .select("subject_id", "feature").unique().group_by("feature").len())
-        pa, pb = present(a), present(b)
-        f = (pa.rename({"len": "n_res"}).join(pb.rename({"len": "n_conv"}), on="feature", how="full", coalesce=True)
-               .with_columns(pl.col("n_res", "n_conv").fill_null(0))
-               .filter(pl.col("n_res") + pl.col("n_conv") >= MIN_PATIENTS))
-        na, nb = a.height, b.height
-        rows = []
-        for feat, x1, x2 in f.select("feature", "n_res", "n_conv").iter_rows():
-            orr = ((x1 + 0.5) * (nb - x2 + 0.5)) / ((na - x1 + 0.5) * (x2 + 0.5))
-            p = fisher_exact([[x1, na - x1], [x2, nb - x2]])[1]
-            rows.append((feat, x1 / na, x2 / nb, orr, p))
-        if not rows:
-            continue
-        ps = np.array([x[4] for x in rows])
-        order = np.argsort(ps)
-        q = np.empty_like(ps)
-        q[order] = np.minimum.accumulate((ps[order] * len(ps) / np.arange(1, len(ps) + 1))[::-1])[::-1]
-        for (feat, s1, s2, orr, p), qq in zip(rows, q):
-            fac_rows.append({"embedding": args.embedding, "map": args.map, "disease": dis, "feature": feat,
-                             "title": cat_title.get(feat, ""), "share_resilient": s1, "share_converted": s2,
-                             "odds_ratio": orr, "p": p, "q_bh": float(min(qq, 1.0)), "n_resilient": na, "n_converted": nb})
-        print(f"{dis}: R {na}, C+P {nb}, {len(rows)} features ({time.time() - t0:.0f}s)", flush=True)
+        st = lab["status"].to_numpy()
+        cohort = (pts.select("point_id", "subject_id", pl.col("T_day").alias("T"), "split")
+                     .filter(pl.Series(np.isin(st, ["positive"] + XFREE + ["death", "no_followup"]))
+                             & pl.col("split").is_in(["val", "test"]) & pl.col("point_id").is_in(survive.implode()))
+                     .sort("T").unique("subject_id", keep="first").select("subject_id", "T"))
+        for comp, other in [("vs_high_r_with_x", b), ("vs_general_cohort", cohort)]:
+            if a.height < MIN_PATIENTS or other.height < MIN_PATIENTS:
+                continue
+            for row in compare(a, other, feats):
+                fac_rows.append({"embedding": args.embedding, "map": args.map, "disease": dis, "comparison": comp,
+                                 "title": cat_title.get(row["feature"], ""), **row})
+        print(f"{dis}: R {a.height}, C+P {b.height}, cohort {cohort.height} ({time.time() - t0:.0f}s)", flush=True)
 
     base = res_dir / "verify" / f"{args.embedding}_{args.map}"
     outc = pl.DataFrame(out_rows)
@@ -192,7 +204,7 @@ def main():
                           "icu_stays_std", "any_icu_std").with_columns(pl.selectors.float().round(3)))
         top = (fac.filter(pl.col("q_bh") < 0.05).sort("disease", "odds_ratio", descending=[False, True])
                   .group_by("disease", maintain_order=True).head(6))
-        print(top.select("disease", "feature", "title", "share_resilient", "share_converted", "odds_ratio", "q_bh")
+        print(top.select("disease", "comparison", "feature", "title", "share_resilient", "share_other", "odds_ratio", "q_bh")
                  .with_columns(pl.selectors.float().round(3)))
     print(f"written {base}_outcomes.csv and _factors.csv")
 
