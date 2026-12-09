@@ -106,6 +106,36 @@ def compare(a, b, feats):
     return rows
 
 
+def three_way(res, diag, cohort, feats):
+    """Per feature: share in the general cohort, the diagnosed and the confirmed resilient; odds ratios of the
+    diagnosed and of the resilient against the cohort, and of the resilient against the diagnosed (BH q)."""
+    def present(grp):
+        return (grp.join(feats, on="subject_id", how="inner").filter(pl.col("day") <= pl.col("T"))
+                   .select("subject_id", "feature").unique().group_by("feature").len())
+    f = (present(cohort).rename({"len": "xc"})
+           .join(present(diag).rename({"len": "xd"}), on="feature", how="full", coalesce=True)
+           .join(present(res).rename({"len": "xr"}), on="feature", how="full", coalesce=True)
+           .with_columns(pl.col("xc", "xd", "xr").fill_null(0))
+           .filter((pl.col("xd") + pl.col("xr") >= MIN_PATIENTS) & (pl.col("xc") >= MIN_PATIENTS)))
+    nc, nd, nr = cohort.height, diag.height, res.height
+    o = lambda x1, n1, x2, n2: ((x1 + 0.5) * (n2 - x2 + 0.5)) / ((n1 - x1 + 0.5) * (x2 + 0.5))  # noqa: E731
+    rows = []
+    for feat, xc, xd, xr in f.select("feature", "xc", "xd", "xr").iter_rows():
+        rows.append({"feature": feat, "share_cohort": xc / nc, "share_diagnosed": xd / nd, "share_resilient": xr / nr,
+                     "or_diagnosed_vs_cohort": o(xd, nd, xc, nc), "or_resilient_vs_cohort": o(xr, nr, xc, nc),
+                     "or_resilient_vs_diagnosed": o(xr, nr, xd, nd),
+                     "p": fisher_exact([[xr, nr - xr], [xd, nd - xd]])[1], "n_cohort": nc, "n_diagnosed": nd, "n_resilient": nr})
+    if rows:
+        ps = np.array([r["p"] for r in rows])
+        order = np.argsort(ps)
+        q = np.empty_like(ps)
+        q[order] = np.minimum.accumulate((ps[order] * len(ps) / np.arange(1, len(ps) + 1))[::-1])[::-1]
+        for r, qq in zip(rows, q):
+            r["q_resilient_vs_diagnosed"] = float(min(qq, 1.0))
+            del r["p"]
+    return rows
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--embedding", required=True)
@@ -151,7 +181,7 @@ def main():
         cat_title.setdefault(f"ICD{v} {c[:3]}", t)
     print(f"sources ready ({time.time() - t0:.0f}s)", flush=True)
 
-    out_rows, fac_rows = [], []
+    out_rows, fac_rows, three_rows = [], [], []
     for dis, lab in labels.group_by("disease", maintain_order=True):
         dis = dis[0]
         lab = lab.sort("point_id")
@@ -186,6 +216,16 @@ def main():
                      .filter(pl.Series(np.isin(st, ["positive"] + XFREE + ["death", "no_followup"]))
                              & pl.col("split").is_in(["val", "test"]) & pl.col("point_id").is_in(survive.implode()))
                      .sort("T").unique("subject_id", keep="first").select("subject_id", "T"))
+        # diagnosed: validation / test patients with a first X within 3 years (year 1 or years 2-3), any r
+        lt_st = lt["status"].to_numpy()
+        diag_mask = (st == "positive") | (np.isin(st, XFREE) & (lt_st == "positive"))
+        diagnosed = (pts.select("point_id", "subject_id", pl.col("T_day").alias("T"), "split")
+                        .filter(pl.Series(diag_mask) & pl.col("split").is_in(["val", "test"])
+                                & pl.col("point_id").is_in(survive.implode()))
+                        .sort("T").unique("subject_id", keep="first").select("subject_id", "T"))
+        if min(a.height, diagnosed.height, cohort.height) >= MIN_PATIENTS:
+            three_rows.extend({"embedding": args.embedding, "map": args.map, "disease": dis,
+                               "title": cat_title.get(x["feature"], ""), **x} for x in three_way(a, diagnosed, cohort, feats))
         for comp, other in [("vs_high_r_with_x", b), ("vs_general_cohort", cohort)]:
             if a.height < MIN_PATIENTS or other.height < MIN_PATIENTS:
                 continue
@@ -199,6 +239,7 @@ def main():
     outc.write_csv(f"{base}_outcomes.csv")
     fac = pl.DataFrame(fac_rows)
     fac.write_csv(f"{base}_factors.csv")
+    pl.DataFrame(three_rows).write_csv(f"{base}_factors3.csv")
     with pl.Config(tbl_rows=80, tbl_width_chars=230, tbl_cols=14):
         print(outc.select("disease", "group", "patients", "age_mean", "female_share", "admissions_std", "ed_visits_std",
                           "icu_stays_std", "any_icu_std").with_columns(pl.selectors.float().round(3)))
