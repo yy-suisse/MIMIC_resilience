@@ -89,9 +89,10 @@ LEXICON = {
                       r"|\bend[- ]stage (renal|kidney) (disease|failure)\b", I),
     "hf": re.compile(r"\b(congestive )?(heart|cardiac) failure\b|\b[ads]?CHF\b|\bHF(r|p|mr|rec)EF\b|\bADHF\b", I),
     "liver": re.compile(r"(?<!non)(?<!non-)(?<!non )(?<!pre)\bcirrho(sis|tic)\b"
-                        r"|\b(alcoholic|alcohol[- ]related|etoh|alcohol[- ]induced) (liver disease|hepatitis|fatty liver)\b"
-                        r"|\b(liver|hepatic) fibrosis\b|\bportal (hypertension|hypertensive|htn)\b"
-                        r"|\bend[- ]stage liver disease\b|\bESLD\b|\bchronic (liver|hepatic) failure\b", I),
+                        r"|\b(alcoholic|alcohol[- ]related|etoh|alcohol[- ]induced) (liver disease|hepatitis)\b"
+                        r"|\bportal (hypertension|hypertensive|htn)\b|\bESLD\b|\bchronic (liver|hepatic) failure\b", I),
+    # 2026-12-21 (yy): "alcoholic fatty liver", "liver / hepatic fibrosis", "end-stage liver disease" dropped, as
+    # their list items agree with the liver codes in 24-62 % only (note_code_agreement.py)
 }
 # sections of discharge_sections.csv.gz read, True = historical by place (past medical history)
 SECTIONS = {"chief_complaint": False, "history_of_present_illness": False, "past_medical_history": True,
