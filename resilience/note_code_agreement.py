@@ -11,7 +11,7 @@ dx = pl.read_csv(r"D:\MIMIC\mimic-iv-3.1\hosp\diagnoses_icd.csv.gz", columns=["s
                  schema_overrides={"icd_code": pl.String})
 adm = pl.read_csv(r"D:\MIMIC\mimic-iv-3.1\hosp\admissions.csv.gz", columns=["subject_id", "hadm_id", "admittime"])
 rows = []
-for dis in ["ckd", "hf", "liver"]:
+for dis in ["ckd", "hf", "liver", "vte", "mi", "pancreatitis", "delirium"]:
     hit = pl.lit(False)
     for v, rx in cfg["diseases"][dis]["codes"]:
         hit = hit | ((pl.col("icd_version") == v) & pl.col("icd_code").str.contains(rx))
