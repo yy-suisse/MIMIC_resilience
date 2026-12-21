@@ -13,6 +13,7 @@ Goal: find points that look like patients who get disease X, but who do not get 
 | R5 | `compare_maps.py` | neighbour and candidate overlap between maps | `scores\compare_maps.csv` |
 | R6 | `order_check.py` | risk order P > T > U around the anchors, centred maps | `order_check\<name>\<map>\`, `order_check\order_all.csv` |
 | R7 | `positive_tests.py`, `resilient_tests.py` | test status (abnormal / negative / untested) of the diagnosed patients, and of the X-free neighbours of the anchors (resilient), with chi-square vs diagnosed and vs all X-free | `positive_tests.csv`, `resilient_tests\<name>_<map>.csv`, `..._chi2.csv` |
+| R8 | `note_audit.py` | discharge summaries (and radiology) as an after-the-fact label: X written but not coded, before T or in the horizon, or ruled out; AUROC / PPV with those points left out or counted positive; note groups of the list; tiered resilient cohort (no retraining) | `notes\mentions.parquet`, `notes\groups.parquet`, `notes\audit\<name>_<map>_eval.csv`, `_groups.csv`, `cohorts\` |
 
 R2 and R3 are independent: the vectors never see a label.
 
@@ -91,6 +92,33 @@ Time in days since birth. Horizon window = (T + g, T + g + H], with g = 0 and H 
 
 - A code takes the start day of its visit; labs by collection time; drugs by start time.
 - To confirm with the clinician: the abnormal thresholds, the T2D drug list, the AKI threshold, and every cut-off and drug list of the code-rule diseases (NT-proBNP 300 or 125, the D-dimer units).
+
+## R8 Note audit (2026-12-21)
+
+The notes never change the model, r or the training labels. They are read after the fact, for CKD, HF and liver first.
+
+- Source: MIMIC-IV-Ext Note Extract `discharge_sections.csv.gz` (one row per admission, one column per section); `--radiology` adds the MIMIC-IV-Note radiology reports. Note day = T_day of the admission's point (the clock of T).
+- Mention: a word list per disease (`LEXICON` in the script), tagged in its sentence (NegEx-style window of 7 words): family, negated, uncertain, affirmed; affirmed is historical (past medical history section, or "history of", "known", "acute on", "s/p" ...) or not, and new ("new", "newly").
+- Note group, first that applies (pre = notes on days <= T, the landmark admission's own summary included; horizon = (T, T + H]):
+
+| Group | Rule | |
+| --- | --- | --- |
+| prevalent_note | affirmed in a pre note, or affirmed historical in a horizon note | P1: left out of the evaluation (main) |
+| new_note | affirmed, not historical, in a horizon note | P2: counted positive (sensitivity only) |
+| ruled_out | negated, never affirmed, up to T + H | P3 |
+| silent_observed | no mention, a horizon note exists | P4 |
+| silent_pre_only | no mention, notes before T only | |
+| no_note | no note up to T + H | P0: unobservable |
+
+- Evaluation variants: original, drop_prevalent (main), drop_strict (pre notes only), new_as_positive (sensitivity).
+- Resilient tiers of the X-free top 5 %: strict = tested negative and ruled out; standard = ruled out or silent_observed; loose = also silent_pre_only; excluded = X in the notes or no note.
+- `notes\validation_sample.csv`: mentions per disease and tag to check by hand (column ok); report the precision per tag.
+
+```powershell
+$env:MIMIC_OUT = "D:\MIMIC\out_code"
+python note_audit.py --embedding BERT_D3 JEPA_D3_hist_z_code
+python note_audit.py --embedding bag --map bag_ctr
+```
 
 ## R4 Resilience score
 
