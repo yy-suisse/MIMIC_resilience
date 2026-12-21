@@ -5,7 +5,12 @@ not coded? Before T (prevalent, not coded) or in the horizon (new, not coded)? A
 The model, its scores r and the training labels never change: the notes only clean the evaluation and the
 resilient cohort.
 
-1. Mentions (cached in <out>/resilience/notes/mentions.parquet, notes.parquet; --rebuild to redo)
+1. Mentions (cached in <out>/resilience/notes_lists/ or notes/: mentions.parquet, notes.parquet; --rebuild to redo)
+   --source lists (default, 2026-12-21, yy: keep it simple): the Extract's structured lists only. Items of
+   past_medical_history.csv.gz (historical; a relative's condition = family) and discharge_diagnosis.csv.gz
+   (current) matching a word list; a note = an admission of the Extract's admissions table. No ruled_out from
+   the lists (they hold present conditions), so the tiers become strict = tested negative and silent_observed.
+   --source text: the sentence rules below on the narrative sections.
    Discharge summaries from MIMIC-IV-Ext Note Extract (discharge_sections.csv.gz: one row per admission, one
    column per section), optionally radiology reports from MIMIC-IV-Note (--radiology). Sections read:
    chief complaint, history of present illness, past medical history, brief hospital course, discharge diagnosis,
@@ -53,7 +58,8 @@ Everything stays on this disk (PhysioNet rules): no note leaves the machine, the
 Usage (PowerShell), once per tokenization folder:
   cd C:\\Users\\yy\\Desktop\\codes_PhD\\jepa_mimic\\resilience
   $env:MIMIC_OUT = "D:\\MIMIC\\out_code"
-  python note_audit.py --embedding BERT_D3 JEPA_D3_hist_z_code
+  python note_audit.py --embedding BERT_D3 JEPA_D3_hist_z_code                  # structured lists
+  python note_audit.py --source text --embedding BERT_D3 JEPA_D3_hist_z_code    # narrative sections
   python note_audit.py --embedding bag --map bag_ctr
   python note_audit.py --extract-only --radiology          # only steps 1, 2 and 4
 """
@@ -226,6 +232,43 @@ def extract(sections_path, note_dir, hosp, pts, diseases, radiology, max_rows=No
     return men, nts
 
 
+def extract_lists(extract_dir, hosp, pts, diseases):
+    """--source lists: the structured lists of the Extract, no sentence rules on the narrative.
+    past_medical_history (concept_name; historical; a relative's condition = family) and discharge_diagnosis
+    (title; current). The word lists match the items; an item's own wording can still negate it ("CHF ruled out").
+    A note = an admission of the Extract's admissions table."""
+    subjects = pts["subject_id"].unique()
+    births = birth_dates(hosp)
+    days = discharge_days(hosp, pts, births)
+    day = lambda df: df.with_columns(pl.col("hadm_id").replace_strict(days, default=None).alias("day")).drop_nulls("day")  # noqa: E731
+    adm = day(pl.read_csv(extract_dir / "admissions.csv.gz", columns=["subject_id", "hadm_id"])
+                .filter(pl.col("subject_id").is_in(subjects.implode())))
+    nts = adm.select("subject_id", ("DS" + pl.col("hadm_id").cast(pl.String)).alias("note_key"),
+                     pl.lit("discharge").alias("source"), pl.col("day").cast(pl.Int64))
+    rows = []
+    pmh = day(pl.read_csv(extract_dir / "past_medical_history.csv.gz", infer_schema_length=0)
+                .with_columns(pl.col("subject_id", "hadm_id").cast(pl.Int64))
+                .filter(pl.col("subject_id").is_in(subjects.implode())))
+    print("  past_medical_history subject:", pmh["subject"].value_counts(sort=True).head(6).rows())
+    if "temporal_status" in pmh.columns:
+        print("  past_medical_history temporal_status:", pmh["temporal_status"].value_counts(sort=True).head(8).rows())
+    for s, h, subj, rel, name, d in pmh.select("subject_id", "hadm_id", "subject", "family_relation",
+                                               "concept_name", "day").iter_rows():
+        relative = bool(rel) or (subj or "patient").strip().lower() not in ("patient", "self", "")
+        for m in find_mentions(name or "", diseases, True):
+            m = (m[0], m[1], "family" if relative else m[2]) + m[3:]
+            rows.append((s, f"DS{h}", "discharge", "past_medical_history", d) + m)
+    dx = day(pl.read_csv(extract_dir / "discharge_diagnosis.csv.gz", columns=["subject_id", "hadm_id", "title"])
+               .filter(pl.col("subject_id").is_in(subjects.implode())))
+    for s, h, title, d in dx.iter_rows():
+        for m in find_mentions(title or "", diseases, False):
+            rows.append((s, f"DS{h}", "discharge", "discharge_diagnosis", d) + m)
+    mcols = ["subject_id", "note_key", "source", "section", "day", "disease", "term", "tag", "historical", "new", "sentence"]
+    men = pl.DataFrame(rows, schema=mcols, orient="row").with_columns(pl.col("day").cast(pl.Int64))
+    print(f"  {nts.height:,} notes, {men.height:,} list items matching a word list")
+    return men, nts
+
+
 # ---- 2. note groups ------------------------------------------------------------------------------------------------
 B = 1_000_000                                                    # key = subject index * B + day (days < 1e6)
 
@@ -339,6 +382,7 @@ def audit_map(emb, mp, res_dir, nd, pts, labels, groups, diseases, args):
         lab = lab.sort("point_id")
         gr = groups.filter((pl.col("disease") == dis) & (pl.col("horizon") == h)).sort("point_id")
         status, group = lab["status"].to_numpy(), gr["note_group"].to_numpy()
+        strict_groups = ["ruled_out"] if args.source == "text" else ["ruled_out", "silent_observed"]
         strict_prev = gr["prevalent_strict"].to_numpy()
         y0 = lab["y"].to_numpy(allow_copy=True).astype(float)
         ref = ~np.isnan(y0) & (split == "train")
@@ -380,7 +424,7 @@ def audit_map(emb, mp, res_dir, nd, pts, labels, groups, diseases, args):
                     row.update(hr)
                 group_rows += rows
             tier = np.select([np.isin(group[top], ["prevalent_note", "new_note", "no_note"]),
-                              (status[top] == "tested_negative") & (group[top] == "ruled_out"),
+                              (status[top] == "tested_negative") & np.isin(group[top], strict_groups),
                               np.isin(group[top], ["ruled_out", "silent_observed"])],
                              ["excluded", "strict", "standard"], default="loose")
             cohort.append(pl.DataFrame({"point_id": pts["point_id"].to_numpy()[top], "split": sp, "disease": dis,
@@ -427,6 +471,10 @@ def main():
     ap.add_argument("--embedding", nargs="*", default=[])
     ap.add_argument("--map", default="c_ctr")
     ap.add_argument("--diseases", nargs="+", default=["ckd", "hf", "liver"])
+    ap.add_argument("--source", choices=["lists", "text"], default="lists",
+                    help="lists: structured past medical history and discharge diagnosis lists (default); "
+                         "text: sentence rules on the narrative sections")
+    ap.add_argument("--extract-dir", default=r"D:\MIMIC\mimic-iv-ext-note-extract\1.0")
     ap.add_argument("--sections", default=r"D:\MIMIC\mimic-iv-ext-note-extract\1.0\discharge_sections.csv.gz")
     ap.add_argument("--note-dir", default=r"D:\MIMIC\mimic-iv-note\2.2\note")
     ap.add_argument("--radiology", action="store_true", help="also the radiology reports of MIMIC-IV-Note")
@@ -437,7 +485,8 @@ def main():
     ap.add_argument("--n-sample", type=int, default=15)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--max-rows", type=int, default=None, help="test: read only the first rows of each note file")
-    ap.add_argument("--notes-subdir", default="notes", help="output folder under <out>/resilience")
+    ap.add_argument("--notes-subdir", default=None,
+                    help="output folder under <out>/resilience (default notes_lists or notes)")
     ap.add_argument("--trajectory-config", default=str(HERE.parent / "bert" / "trajectory_columns.yaml"))
     ap.add_argument("--config", default=str(HERE.parent / "config" / "resilience_config.yaml"))
     args = ap.parse_args()
@@ -446,7 +495,7 @@ def main():
         sys.exit(f"no word list for {bad}: add it to LEXICON")
     tcfg, rcfg = load_yaml(args.trajectory_config), load_yaml(args.config)
     res_dir = Path(tcfg["paths"]["out"]) / rcfg["out_dir"]
-    nd = res_dir / args.notes_subdir
+    nd = res_dir / (args.notes_subdir or ("notes_lists" if args.source == "lists" else "notes"))
     nd.mkdir(exist_ok=True)
     pts = pl.read_parquet(res_dir / "points.parquet").sort("point_id")
     labels = pl.read_parquet(res_dir / "labels.parquet").filter(
@@ -455,8 +504,11 @@ def main():
     men_path, nts_path = nd / "mentions.parquet", nd / "notes.parquet"
     if args.rebuild or not men_path.exists():
         print("1. mentions ...", flush=True)
-        men, nts = extract(Path(args.sections), Path(args.note_dir), Path(rcfg["raw"]["hosp"]), pts, args.diseases,
-                           args.radiology, args.max_rows)
+        if args.source == "lists":
+            men, nts = extract_lists(Path(args.extract_dir), Path(rcfg["raw"]["hosp"]), pts, args.diseases)
+        else:
+            men, nts = extract(Path(args.sections), Path(args.note_dir), Path(rcfg["raw"]["hosp"]), pts, args.diseases,
+                               args.radiology, args.max_rows)
         men.write_parquet(men_path)
         nts.write_parquet(nts_path)
         print(men.group_by("disease", "tag").agg(pl.len()).sort("disease", "tag"))
