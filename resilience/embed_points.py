@@ -170,7 +170,7 @@ def embed_split(a, sub, meta, jcfg, caps, encoder, predictor, settings, batch, d
             for name, (gap, horizon) in settings.items():
                 delta = torch.full((len(c),), float(gap), device=device)
                 length = torch.full((len(c),), float(horizon), device=device)
-                if variant == "hist_z":        # also Z's final query: recent window + history + age in one vector
+                if variant == "hist_z" and "query" in "".join(maps):   # also Z's final query (recent + history + age)
                     y_hat, query = run_predictor(variant, predictor, c, inputs, one_each, delta, length, True)
                     maps[name.replace("yhat", "query")][ids] = query.float().cpu().numpy()
                 else:
@@ -200,8 +200,9 @@ def jepa_maps(args, tcfg, rcfg, pts, device):
 
     dim, variant = cfg["dim"], cfg["variant"]
     c_dim = 2 * dim if variant == "concat_hist" else dim
-    maps = {"c": np.zeros((pts.height, c_dim), np.float32), **{k: np.zeros((pts.height, dim), np.float32) for k in settings}}
-    if variant == "hist_z":
+    # float16 in memory (the maps are saved as float16 anyway): 768k x 512 is 0.8 GB per map instead of 1.6 GB
+    maps = {"c": np.zeros((pts.height, c_dim), np.float16), **{k: np.zeros((pts.height, dim), np.float16) for k in settings}}
+    if variant == "hist_z" and not args.no_query:
         maps.update({k.replace("yhat", "query"): np.zeros((pts.height, dim), np.float32) for k in settings})
     sizes = []
     for s in SPLITS:
@@ -217,7 +218,7 @@ def jepa_maps(args, tcfg, rcfg, pts, device):
             "bert_run": cfg["bert_run"], "recent_days": jcfg["recent_days"], "history": use_history,
             "maps": {"c": {"metric": "cosine"},
                      **{k: {"metric": "cosine", "gap": g, "horizon": h} for k, (g, h) in settings.items()}}}
-    if variant == "hist_z":
+    if variant == "hist_z" and not args.no_query:
         info["maps"].update({k.replace("yhat", "query"): {"metric": "cosine", "gap": g, "horizon": h}
                              for k, (g, h) in settings.items()})
     return maps, pl.concat(sizes).sort("point_id"), info
@@ -383,6 +384,9 @@ def main():
                     help="bag baseline: token arrays and context caps of this model (D1 = concepts only)")
     ap.add_argument("--checkpoint", default="best.pt", help="best.pt or last.pt of the run")
     ap.add_argument("--name", default=None, help="output folder name (default: run folder name, or the baseline)")
+    ap.add_argument("--no-query", action="store_true", help="hist_z: skip the query maps (only c and y_hat)")
+    ap.add_argument("--predictions", nargs="*", default=None,
+                    help="y_hat settings gap:horizon in days (e.g. 0:365 90:365); default: predictions of the config")
     ap.add_argument("--trajectory-config", default=str(HERE.parent / "bert" / "trajectory_columns.yaml"))
     ap.add_argument("--config", default=str(HERE.parent / "config" / "resilience_config.yaml"))
     ap.add_argument("--jepa-config", default=str(HERE.parent / "config" / "jepa_config.yaml"),
@@ -391,8 +395,14 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
+    if args.predictions:
+        rcfg_override = [{"gap": int(x.split(":")[0]), "horizon": int(x.split(":")[1])} for x in args.predictions]
+    else:
+        rcfg_override = None
 
     tcfg, rcfg = load_yaml(args.trajectory_config), load_yaml(args.config)
+    if rcfg_override:
+        rcfg["predictions"] = rcfg_override
     res_dir = Path(tcfg["paths"]["out"]) / rcfg["out_dir"]
     pts = pl.read_parquet(res_dir / "points.parquet").sort("point_id")
     assert (pts["point_id"].to_numpy() == np.arange(pts.height)).all(), "point_id must be 0 .. n-1"
@@ -424,7 +434,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     for k, v in maps.items():
         np.save(out_dir / f"{k}.npy", v.astype(np.float16))
-        print(f"  {k}: {v.shape}, mean per-dimension std {v.std(0).mean():.3f}", flush=True)
+        print(f"  {k}: {v.shape}, mean per-dimension std {v[::50].astype(np.float32).std(0).mean():.3f}", flush=True)
     if sizes is not None:
         sizes.write_parquet(out_dir / "context.parquet")
         print(sizes.select(pl.col("history_items").mean().round(1), pl.col("recent_tokens").mean().round(1)))
