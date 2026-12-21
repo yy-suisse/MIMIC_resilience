@@ -93,6 +93,12 @@ LEXICON = {
                         r"|\bportal (hypertension|hypertensive|htn)\b|\bESLD\b|\bchronic (liver|hepatic) failure\b", I),
     # 2026-12-21 (yy): "alcoholic fatty liver", "liver / hepatic fibrosis", "end-stage liver disease" dropped, as
     # their list items agree with the liver codes in 24-62 % only (note_code_agreement.py)
+    # 2026-12-21 (yy): diseases often written but not coded (feasibility count: notes-only share 10-20 %)
+    "vte": re.compile(r"\bpulmonary embol(ism|us|i)\b|\bdeep (vein|venous) thrombos[ie]s\b|\bDVT\b|\bVTE\b"
+                      r"|\bvenous thromboembolism\b", I),
+    "mi": re.compile(r"\bmyocardial infarction\b|\bN?STEMI\b|\bheart attack\b|\bMI\b"),   # case kept: "mi" is common
+    "pancreatitis": re.compile(r"(?<!chronic )\bpancreatitis\b", I),
+    "delirium": re.compile(r"\bdelirium\b|\bacute confusional state\b", I),
 }
 # sections of discharge_sections.csv.gz read, True = historical by place (past medical history)
 SECTIONS = {"chief_complaint": False, "history_of_present_illness": False, "past_medical_history": True,

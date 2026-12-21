@@ -105,6 +105,11 @@ diseases:
     rule: codes
     gap: 0
     codes: [[10, '^I48'], [9, '^4273[12]$']]              # no test: the ECG is not in hosp
+  delirium:                          # 2026-12-21 (yy): under-coded in MIMIC, often named only in the notes
+    name: Delirium
+    rule: codes
+    gap: 0
+    codes: [[10, '^F05'], [9, '^293[01]']]                 # delirium due to a known physiological condition; no test
 
 thresholds:                          # check
   hba1c_onset: 6.5

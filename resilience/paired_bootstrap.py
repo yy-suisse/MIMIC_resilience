@@ -112,6 +112,8 @@ def main():
     ap.add_argument("--b", required=True, help="compared map, e.g. JEPA_D3_hist_z_code/c_ctr")
     ap.add_argument("--splits", nargs="*", default=["val", "test"])
     ap.add_argument("--n-boot", type=int, default=1000)
+    ap.add_argument("--diseases", nargs="*", default=None, help="only these diseases (default: all scored by both maps)")
+    ap.add_argument("--out-folder", default="paired", help="output folder under scores/ (default paired)")
     ap.add_argument("--seed", type=int, default=0, help="as score.py (tie order of the top q)")
     ap.add_argument("--trajectory-config", default=str(HERE.parent / "bert" / "trajectory_columns.yaml"))
     ap.add_argument("--config", default=str(HERE.parent / "config" / "resilience_config.yaml"))
@@ -126,6 +128,8 @@ def main():
     sc_b, met_b = load_map(scores_dir, args.b)
     pairs = sc_a.select("disease", "horizon").unique().join(sc_b.select("disease", "horizon").unique(),
                                                             on=["disease", "horizon"]).sort(["horizon", "disease"])
+    if args.diseases:
+        pairs = pairs.filter(pl.col("disease").is_in(args.diseases))
     rows = []
     for disease, horizon in pairs.iter_rows():
         key = (pl.col("disease") == disease) & (pl.col("horizon") == horizon)
@@ -154,7 +158,7 @@ def main():
     out = pl.concat([g.with_columns(p_holm=pl.Series(holm(g["p"].to_numpy())))
                      for _, g in out.group_by(["split", "horizon", "metric"], maintain_order=True)])
     out = out.sort(["metric", "horizon", "split", "disease"])
-    folder = scores_dir / "paired"
+    folder = scores_dir / args.out_folder
     folder.mkdir(exist_ok=True)
     path = folder / f"{map_tag(args.a)}__vs__{map_tag(args.b)}.csv"
     out.write_csv(path)
