@@ -526,7 +526,10 @@ def main():
         print(groups.join(labels.select("point_id", "disease", "horizon", "status"), on=["point_id", "disease", "horizon"])
                     .filter(pl.col("status").is_in(XFREE) & (pl.col("horizon") == 365))
                     .group_by("disease", "note_group").agg(pl.len().alias("xfree_points")).sort("disease", "note_group"))
-    validation_sample(men, pts, labels, args.n_sample, args.seed, nd / "validation_sample.csv")
+    try:
+        validation_sample(men, pts, labels, args.n_sample, args.seed, nd / "validation_sample.csv")
+    except OSError as e:                                    # e.g. the file is open in Excel: keep it as it is
+        print(f"validation_sample.csv not rewritten ({e})")
     if args.extract_only:
         return
     print("3. evaluation ...", flush=True)
