@@ -344,6 +344,9 @@ def main():
     ap.add_argument("--outcome-horizon", type=int, default=365,
                     help="X-free / converter over (T, T + this]; other than --horizon: read from labels_long.parquet, with "
                          "a risk model fitted on that outcome. The high-risk patients stay those of r at --horizon.")
+    ap.add_argument("--same-follow-up", action="store_true",
+                    help="keep only the high-risk patients seen again after T + outcome horizon, converters included, in every "
+                         "table (regions and features too); outputs get the suffix _fu")
     ap.add_argument("--q", type=float, default=0.05)
     ap.add_argument("--k", type=int, default=50, help="number of regions of the main analysis")
     ap.add_argument("--n-sim", type=int, default=500)
@@ -410,6 +413,9 @@ def main():
     for i in range(0, len(ref), 20000):                # centring on the train points, as score.py --center
         mu += vec[ref[i:i + 20000]].astype(np.float64).sum(0)
     mu /= len(ref)
+    if args.same_follow_up:
+        seen = last_visit >= T + args.outcome_horizon
+        TOP = {d: {q: v[seen[v]] for q, v in TOP[d].items()} for d in TOP}
     print(f"ready ({time.time() - t0:.0f}s)", flush=True)
 
     set_rows, reg_rows, rf_rows, feat_rows, cal_rows = [], [], [], [], []
@@ -489,6 +495,7 @@ def main():
 
         # regions of the main setting
         eta = fit["a"] + fit["b"] * x
+        shift = fit_fixed(z[~tr], np.ones((int((~tr).sum()), 1)), eta[~tr])[0][0]    # held-out level, as in held_out()
         xy = centres - centres.mean(0)
         xy = xy @ np.linalg.svd(xy, full_matrices=False)[2][:2].T        # centres on their first two components
         F = (feats.filter(pl.col("point_id").is_in(pl.Series(rows).implode())))
@@ -502,13 +509,16 @@ def main():
             a_, b_ = (g == j) & tr, (g == j) & ~tr
             row = {"disease": d, "region": j, "x": float(xy[j, 0]), "y": float(xy[j, 1]), "u": fit["u"][j], "lo": fit["lo"][j],
                    "hi": fit["hi"][j], "raw": raw[j], "p_resilient": fit["p_pos"][j]}
-            for nm, m_ in [("train", a_), ("held_out", b_)]:
-                big = m_.sum() >= 10
+            for nm, m_ in [("train", a_), ("held_out", b_)]:          # a rate is shown only with >= 10 in both outcomes
+                big = min(z[m_].sum(), (1 - z[m_]).sum()) >= 10
                 row |= {f"n_{nm}": small(m_.sum()), f"xfree_{nm}": float(z[m_].mean()) if big else None,
                         f"expected_{nm}": float(expit(eta[m_]).mean()) if big else None}
+            e_ = expit(eta[b_] + shift)                                # held-out: excess of X-free in the region, z-score
+            row["z_held_out"] = float((z[b_] - e_).sum() / np.sqrt((e_ * (1 - e_)).sum())) if b_.sum() >= 10 else None
             m_ = g == j
             row |= {"age": float(risk["age_years"].to_numpy()[rows][m_].mean()), "female": float(risk["female"].to_numpy()[rows][m_].mean()),
-                    "untested": float((status[m_] == "untested").mean())} if m_.sum() >= 10 else {}
+                    "untested": float((status[m_] == "untested").mean())
+                    if min((status[m_] == "untested").sum(), (status[m_] != "untested").sum()) >= 10 else None} if m_.sum() >= 10 else {}
             reg_rows.append(row)
             sh, rest = M[a_].mean(0), M[tr & ~a_].mean(0)
             cnt = M[a_].sum(0)
@@ -531,8 +541,9 @@ def main():
             q2[picked] = bh(p2[picked])
         for i, f_ in enumerate(use):
             a_, b_ = tr & (z == 1), tr & (z == 0)
+            ok_ = min(M[a_, f_].sum(), M[b_, f_].sum(), (1 - M[a_, f_]).sum(), (1 - M[b_, f_]).sum()) >= 10
             feat_rows.append({"disease": d, "feature": names[f_], "title": titles.get(names[f_], ""), "patients_train": int(n_f[f_]),
-                              "share_xfree": float(M[a_, f_].mean()), "share_converters": float(M[b_, f_].mean()),
+                              "share_xfree": float(M[a_, f_].mean()) if ok_ else None, "share_converters": float(M[b_, f_].mean()) if ok_ else None,
                               "or_raw": float(np.exp(beta[i])), "weight": float(wt[i]), "or_pooled": float(np.exp(post[i])),
                               "lo": float(np.exp(post[i] - 1.96 * psd[i])), "hi": float(np.exp(post[i] + 1.96 * psd[i])),
                               "picked": bool(picked[i]), "or_held_out": float(np.exp(beta2[i])),
@@ -541,7 +552,7 @@ def main():
                               "prior_mean": float(np.exp(m0)), "prior_sd": float(s0)})
         print(f"  {d} | features: {len(use)} tested, spread s {s0:.3f}, {picked.sum()} picked, "
               f"{int(np.nansum(q2 < 0.05))} confirmed held-out (q < 0.05), same direction {np.mean((beta2 * sign > 0)[picked]) if picked.any() else np.nan:.0%}", flush=True)
-        tag = ("" if len(diseases) > 1 else f"_{d}") + ("" if own else f"_h{args.outcome_horizon}")
+        tag = ("" if len(diseases) > 1 else f"_{d}") + ("" if own else f"_h{args.outcome_horizon}") + ("_fu" if args.same_follow_up else "")
         for nm, rows_ in [("settings", set_rows), ("regions", reg_rows), ("region_features", rf_rows), ("features", feat_rows), ("calibration", cal_rows)]:
             pl.DataFrame(rows_, infer_schema_length=None).write_csv(od / f"{nm}{tag}.csv")
     summary = summarise(pl.DataFrame(set_rows, infer_schema_length=None))
