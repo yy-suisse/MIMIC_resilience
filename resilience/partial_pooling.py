@@ -36,6 +36,7 @@ Usage (PowerShell):
   python partial_pooling.py --diseases ckd
   python partial_pooling.py --outcome-horizon 1095 --n-sim 0      # X-free at 3 years, every disease
   python partial_pooling.py                       # every disease (the cache is reused)
+  python partial_pooling.py --diseases liver --outcome-horizon 1095 --same-follow-up --n-sim 0 --extra-risk hepatitis
 """
 import argparse
 import sys
@@ -70,6 +71,22 @@ RISK_CODES = {                                       # risk factors outside the 
     "coronary": [[10, "^I25"], [9, "^414"]], "stroke": [[10, "^I6[0-9]"], [9, "^43[0-8]"]],
     "anaemia": [[10, "^D[56]"], [9, "^28[0-5]"]], "alcohol": [[10, "^F10"], [9, "^30[35]0"]],
     "gout": [[10, "^M10"], [9, "^274"]], "stones": [[10, "^N20"], [9, "^592"]]}
+# extra risk factors, added on request (--extra-risk) after the liver and AF regions of 2026-12-27 pointed to them:
+# {group: {column: codes, or a drug-name regex}}, each known at or before T
+EXTRA_RISK = {
+    "hepatitis": {"viral_hepatitis": [[10, "^B1[5-9]"], [10, "^Z225"], [9, "^070"], [9, "^V026"]]},
+    "liver_signs": {                                 # liver disease that is not the outcome, alcohol harm, HIV
+        "other_liver": [[10, "^K7[1356]"], [9, "^571[489]"], [9, "^573"], [9, "^7948"], [10, "^R74"], [9, "^7904"]],
+        "alcohol_mental": [[9, "^291"]], "drug_use": [[10, "^F1[1-69]"], [9, "^30[45]"]],
+        "varices": [[10, "^I85"], [9, "^456[0-2]"]], "low_platelets": [[10, "^D69[56]"], [9, "^287[345]"]],
+        "hiv": [[10, "^B20"], [10, "^Z21"], [9, "^042"], [9, "^V08"]]},
+    "anticoagulation": {
+        "warfarin": "warfarin|coumadin|jantoven", "doac": "apixaban|eliquis|rivaroxaban|xarelto|dabigatran|pradaxa|edoxaban",
+        "long_term_anticoagulant": [[10, "^Z7901"], [9, "^V5861"]],
+        "old_clot": [[10, "^Z867[1]"], [10, "^I2782"], [10, "^I825"], [9, "^V125[125]"], [9, "^4162"], [9, "^4535"]],
+        "thrombophilia": [[10, "^D68[56]"], [9, "^2898[12]"]],
+        "heart_valve": [[10, "^Z95[234]"], [10, "^I3[4-7]"], [10, "^I0[5-8]"], [9, "^V422"], [9, "^V433"], [9, "^39[4-7]"], [9, "^424"]],
+        "other_rhythm": [[10, "^I4[79]"], [10, "^R00[012]"], [9, "^427[0-24-9]"], [9, "^785[01]"]]}}
 
 
 # ---- 1. the partial pooling model -------------------------------------------------------------------------
@@ -214,6 +231,31 @@ def risk_table(pts, labels, src, diseases):
     return f.join(last, on="subject_id", how="left").sort("point_id")
 
 
+def extra_risk_table(pts, src, groups):
+    """One 0/1 column per extra risk factor of the groups: a code or a drug on or before T."""
+    from build_labels import code_days, day_of
+    f = pts.select("point_id", "subject_id", pl.col("T_day").cast(pl.Int64).alias("T"))
+    for g in groups:
+        for name, rule in EXTRA_RISK[g].items():
+            if isinstance(rule, str):
+                days = (src["drugs"].filter(pl.col("drug").str.contains(rule))
+                                    .select("subject_id", day_of(pl.col("time")).alias("day")))
+            else:
+                days = code_days(src["dx"], rule)
+            first = days.group_by("subject_id").agg(pl.col("day").min().cast(pl.Int64).alias("_d"))
+            f = (f.join(first, on="subject_id", how="left", maintain_order="left")
+                  .with_columns((pl.col("_d") <= pl.col("T")).fill_null(False).cast(pl.Int8).alias(f"x_{name}")).drop("_d"))
+    return f.sort("point_id").drop("subject_id", "T")
+
+
+def in_notes_before(pts, men, disease):
+    """True for the points with the disease affirmed in a discharge list of the patient dated at or before T."""
+    first = (men.filter((pl.col("disease") == disease) & (pl.col("tag") == "affirmed"))
+                .group_by("subject_id").agg(pl.col("day").min().cast(pl.Int64).alias("_d")))
+    return (pts.join(first, on="subject_id", how="left", maintain_order="left")
+               .select((pl.col("_d") <= pl.col("T_day")).fill_null(False)).to_series().to_numpy())
+
+
 def high_risk_features(res_dir, out, src, pts, ids):
     """Features of the points ids at or before T: ICD categories, drugs, and labs whose last result is high / low."""
     import pyarrow.parquet as pq
@@ -347,6 +389,11 @@ def main():
     ap.add_argument("--same-follow-up", action="store_true",
                     help="keep only the high-risk patients seen again after T + outcome horizon, converters included, in every "
                          "table (regions and features too); outputs get the suffix _fu")
+    ap.add_argument("--extra-risk", nargs="*", default=[], choices=list(EXTRA_RISK),
+                    help="extra risk factors for the risk model (suffix _x and the groups)")
+    ap.add_argument("--drop-notes", action="store_true",
+                    help="drop the points whose notes already list the disease at or before T (cache/mentions.parquet, "
+                         "written by af_before_landmark.py --extract); suffix _notes")
     ap.add_argument("--q", type=float, default=0.05)
     ap.add_argument("--k", type=int, default=50, help="number of regions of the main analysis")
     ap.add_argument("--n-sim", type=int, default=500)
@@ -406,6 +453,22 @@ def main():
         titles.setdefault(f"ICD{v} {c.strip()[:3]}", t)
     last_visit = risk["last_visit"].to_numpy()
     X_all = risk.drop("point_id", "subject_id", "T", "last_visit").cast(pl.Float32)
+    if args.extra_risk:
+        fx = od / "cache" / "extra_risk.parquet"      # every group at once; a run takes only the columns it asks for
+        if not fx.exists():
+            src = load_sources(out, rcfg, ["t2d"])     # t2d: the only disease whose sources hold every drug name
+            extra_risk_table(pts, src, list(EXTRA_RISK)).write_parquet(fx)
+        cols = [f"x_{c}" for g in args.extra_risk for c in EXTRA_RISK[g]]
+        extra = pl.read_parquet(fx).sort("point_id").select(cols)
+        print("extra risk factors, share of points: " + ", ".join(f"{c} {extra[c].mean():.1%}" for c in cols), flush=True)
+        X_all = pl.concat([X_all, extra.cast(pl.Float32)], how="horizontal")
+    if args.drop_notes:
+        men = pl.read_parquet(od / "cache" / "mentions.parquet", columns=["subject_id", "day", "disease", "tag"])
+        for d in diseases:                            # the high-risk list stays the same, only smaller
+            assert (men["disease"] == d).any(), f"{d}: no mention in cache/mentions.parquet"
+            hit = in_notes_before(pts, men, d) & ~np.isnan(Y[d])
+            print(f"{d}: {hit.sum():,} of {(~np.isnan(Y[d])).sum():,} evaluated points dropped (disease in the notes at or before T)", flush=True)
+            Y[d][hit] = np.nan
     demo_cols = ["age_years", "female"]
     vec = np.load(res_dir / "embeddings" / args.embedding / f"{args.map}.npy", mmap_mode="r")
     ref = np.nonzero(split == "train")[0]
@@ -418,6 +481,8 @@ def main():
         TOP = {d: {q: v[seen[v]] for q, v in TOP[d].items()} for d in TOP}
     print(f"ready ({time.time() - t0:.0f}s)", flush=True)
 
+    variant = (("" if own else f"_h{args.outcome_horizon}") + ("_fu" if args.same_follow_up else "")
+               + ("_x-" + "-".join(args.extra_risk) if args.extra_risk else "") + ("_notes" if args.drop_notes else ""))
     set_rows, reg_rows, rf_rows, feat_rows, cal_rows = [], [], [], [], []
     for d in diseases:
         rng = np.random.default_rng(args.seed)
@@ -493,7 +558,9 @@ def main():
                 keep=last_visit >= T + args.outcome_horizon)
         run("random regions (null control)", shuffle=True)
 
-        # regions of the main setting
+        # regions of the main setting; members (patient-level) stay in cache/, for af_before_landmark.py
+        pl.DataFrame({"point_id": rows, "region": g, "split": split[rows], "z": z, "expected": expit(fit["a"] + fit["b"] * x)}
+                     ).write_parquet(od / "cache" / f"members_{d}{variant}.parquet")
         eta = fit["a"] + fit["b"] * x
         shift = fit_fixed(z[~tr], np.ones((int((~tr).sum()), 1)), eta[~tr])[0][0]    # held-out level, as in held_out()
         xy = centres - centres.mean(0)
@@ -552,7 +619,7 @@ def main():
                               "prior_mean": float(np.exp(m0)), "prior_sd": float(s0)})
         print(f"  {d} | features: {len(use)} tested, spread s {s0:.3f}, {picked.sum()} picked, "
               f"{int(np.nansum(q2 < 0.05))} confirmed held-out (q < 0.05), same direction {np.mean((beta2 * sign > 0)[picked]) if picked.any() else np.nan:.0%}", flush=True)
-        tag = ("" if len(diseases) > 1 else f"_{d}") + ("" if own else f"_h{args.outcome_horizon}") + ("_fu" if args.same_follow_up else "")
+        tag = ("" if len(diseases) > 1 else f"_{d}") + variant
         for nm, rows_ in [("settings", set_rows), ("regions", reg_rows), ("region_features", rf_rows), ("features", feat_rows), ("calibration", cal_rows)]:
             pl.DataFrame(rows_, infer_schema_length=None).write_csv(od / f"{nm}{tag}.csv")
     summary = summarise(pl.DataFrame(set_rows, infer_schema_length=None))

@@ -99,6 +99,8 @@ LEXICON = {
     "mi": re.compile(r"\bmyocardial infarction\b|\bN?STEMI\b|\bheart attack\b|\bMI\b"),   # case kept: "mi" is common
     "pancreatitis": re.compile(r"(?<!chronic )\bpancreatitis\b", I),
     "delirium": re.compile(r"\bdelirium\b|\bacute confusional state\b", I),
+    # 2026-12-27: used by af_before_landmark.py; "AF" / "PAF" in capitals only
+    "af": re.compile(r"(?i:\batrial[- ](fibrillation|flutter|fib)\b|\ba[-. ]{0,2}(fib|flutter)\b)|\bP?AF\b"),
 }
 # sections of discharge_sections.csv.gz read, True = historical by place (past medical history)
 SECTIONS = {"chief_complaint": False, "history_of_present_illness": False, "past_medical_history": True,
