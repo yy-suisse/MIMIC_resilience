@@ -21,6 +21,9 @@ Tests      1. tau > 0 on train: likelihood ratio, p-value from data simulated wi
               slope of u_j (1 = the pooled values have the right size, 0 = nothing), one-sided p
            3. held-out log-loss: no region / raw region rate / pooled region rate
            Decision rule, fixed before looking at the results: regions really differ if 1 AND 2 have p < 0.05.
+           Extension (2026-12-27, after the CKD 1-year run, before the others): k-means depends on its start, so
+           each p is combined over 5 starts as 2 x median (valid whatever their dependence); the larger of the two
+           p is corrected over the diseases (Holm); and the result must hold with the same follow-up for everyone.
 Features   per feature at or before T (ICD category, drug, lab high / low): log odds ratio of X-free among the
            high-risk train patients, adjusted for p_i; pooled over features, beta_f ~ N(m, s^2); then the same
            estimate on validation + test for the features whose pooled interval excludes 0.
@@ -31,6 +34,7 @@ Outputs in <out>/resilience/pooling/: settings.csv, regions.csv, region_features
 Usage (PowerShell):
   $env:MIMIC_OUT = "D:\\MIMIC\\out_label"
   python partial_pooling.py --diseases ckd
+  python partial_pooling.py --outcome-horizon 1095 --n-sim 0      # X-free at 3 years, every disease
   python partial_pooling.py                       # every disease (the cache is reused)
 """
 import argparse
@@ -305,6 +309,28 @@ def top_points(r, y, split, patient, q):
     return rows[np.unique(patient[rows], return_index=True)[1]]
 
 
+def summarise(st):
+    """Per disease: tau and the two p-values over the 5 k-means starts (2 x median), Holm over the diseases."""
+    rows = []
+    for d in st["disease"].unique(maintain_order=True):
+        row = {"disease": d}
+        for tag, name in [("", "main"), ("_fu", "same follow-up asked of both groups")]:
+            x = st.filter((pl.col("disease") == d) & ((pl.col("setting") == name) | pl.col("setting").str.starts_with(name + ", k-means")))
+            twice = lambda c: float(min(1.0, 2 * x[c].cast(pl.Float64).fill_null(1.0).median()))  # noqa: E731
+            row |= {f"starts{tag}": x.height, f"patients{tag}": x["patients_train"][0], f"tau{tag}": x["tau"].median(),
+                    f"p_tau{tag}": twice("p_tau_chi2"), f"p_held_out{tag}": twice("p_held_out"),
+                    f"slope{tag}": x["slope"].cast(pl.Float64).median()}
+            row[f"p_both{tag}"] = max(row[f"p_tau{tag}"], row[f"p_held_out{tag}"])
+        rows.append(row)
+    for tag in ["", "_fu"]:
+        p = np.array([r_[f"p_both{tag}"] for r_ in rows])
+        o, h = np.argsort(p), np.empty(len(p))
+        h[o] = np.minimum(1, np.maximum.accumulate(p[o] * (len(p) - np.arange(len(p)))))
+        for r_, v in zip(rows, h):
+            r_[f"p_holm{tag}"] = float(v)
+    return pl.DataFrame(rows).with_columns(differs=(pl.col("p_holm") < 0.05) & (pl.col("p_holm_fu") < 0.05))
+
+
 def small(n):
     return int(n) if n >= 10 else None
 
@@ -315,6 +341,9 @@ def main():
     ap.add_argument("--map", default="c")
     ap.add_argument("--diseases", nargs="*", default=None)
     ap.add_argument("--horizon", type=int, default=365)
+    ap.add_argument("--outcome-horizon", type=int, default=365,
+                    help="X-free / converter over (T, T + this]; other than --horizon: read from labels_long.parquet, with "
+                         "a risk model fitted on that outcome. The high-risk patients stay those of r at --horizon.")
     ap.add_argument("--q", type=float, default=0.05)
     ap.add_argument("--k", type=int, default=50, help="number of regions of the main analysis")
     ap.add_argument("--n-sim", type=int, default=500)
@@ -340,10 +369,11 @@ def main():
     labels = pl.read_parquet(res_dir / "labels.parquet").filter((pl.col("horizon") == args.horizon) & (pl.col("gap") == 0))
     scores = (pl.read_parquet(res_dir / "scores" / args.embedding / f"{args.map}_ctr" / "scores.parquet")
                 .filter(pl.col("horizon") == args.horizon))
-    long3 = pl.read_parquet(res_dir / "labels_long.parquet").filter(pl.col("horizon") == 1095)
+    own = args.outcome_horizon == args.horizon
+    out_lab = labels if own else pl.read_parquet(res_dir / "labels_long.parquet").filter(pl.col("horizon") == args.outcome_horizon)
 
     # outcome, score and high-risk points of every disease of the config (the cache then serves all of them)
-    Y, R, S, S3, TOP = {}, {}, {}, {}, {}
+    Y, R, S, TOP = {}, {}, {}, {}
     for d in rcfg["diseases"]:
         lab_ = labels.filter(pl.col("disease") == d).sort("point_id")
         S[d] = lab_["status"].to_numpy()
@@ -352,8 +382,10 @@ def main():
         r = np.full(pts.height, np.nan)
         r[sc["point_id"].to_numpy()] = sc["r"].to_numpy()
         R[d] = np.where(np.isnan(r), prevalence_of(lab_, pts), r)
-        S3[d] = long3.filter(pl.col("disease") == d).sort("point_id")["status"].to_numpy()
-        TOP[d] = {q: top_points(R[d], Y[d], split, patient, q) for q in (args.q, 0.10)}
+        TOP[d] = {q: top_points(R[d], Y[d], split, patient, q) for q in (args.q, 0.10)}      # chosen at --horizon
+        if not own:
+            S[d] = out_lab.filter(pl.col("disease") == d).sort("point_id")["status"].to_numpy()
+            Y[d] = np.where(S[d] == "positive", 0.0, np.where(np.isin(S[d], XFREE), 1.0, np.nan))
 
     fr, ff, ft = od / "cache" / "risk.parquet", od / "cache" / "features.parquet", od / "cache" / "titles.parquet"
     if not (fr.exists() and ff.exists() and ft.exists()):
@@ -398,7 +430,7 @@ def main():
             m = ev[split[ev] == sp]
             au = {n: roc_auc_score(Y[d][m], P[n][m], sample_weight=w[m]) for n in P}
             top = TOP[d][args.q]
-            top = top[split[top] == sp]
+            top = top[(split[top] == sp) & ~np.isnan(Y[d][top])]
             cal_rows.append({"disease": d, "split": sp, "patients_all": len(np.unique(patient[m])), "auroc_full": au["full"],
                              "auroc_demo": au["demo"], "auroc_r": roc_auc_score(Y[d][m], -R[d][m], sample_weight=w[m]),
                              "high_risk": len(top), "high_risk_xfree": float(Y[d][top].mean()),
@@ -407,10 +439,10 @@ def main():
                              "auroc_r_in_high_risk": roc_auc_score(Y[d][top], -R[d][top])})
         V = {q: unit(vec[TOP[d][q]].astype(np.float32) - mu.astype(np.float32)) for q in TOP[d]}
 
-        def run(name, q=args.q, k=args.k, seed=args.seed, risk_model="full", keep=None, outcome=None, shuffle=False, n_sim=0):
+        def run(name, q=args.q, k=args.k, seed=args.seed, risk_model="full", keep=None, shuffle=False, n_sim=0):
             """One setting: regions, partial pooling on train, held-out check. keep: rows of the high-risk list used."""
             rows, v = TOP[d][q], V[q]
-            z = Y[d][rows] if outcome is None else outcome[rows]
+            z = Y[d][rows]
             ok = ~np.isnan(z) if keep is None else ~np.isnan(z) & keep[rows]
             rows, v, z = rows[ok], v[ok], z[ok].astype(int)
             tr = split[rows] == "train"
@@ -450,9 +482,10 @@ def main():
         run("expected = age and sex", risk_model="demo")
         run("expected = risk model and r", risk_model="full+r")
         run("tested patients only", keep=np.isin(S[d], ["positive", "tested_abnormal", "tested_negative"]))
-        run("same follow-up asked of both groups", keep=last_visit >= T + args.horizon)
+        for s in range(5):                              # converters also seen again after the end of the window
+            run("same follow-up asked of both groups" + (f", k-means seed {s}" if s else ""), seed=s,
+                keep=last_visit >= T + args.outcome_horizon)
         run("random regions (null control)", shuffle=True)
-        run("X-free at 3 years", outcome=np.where(S3[d] == "positive", 0.0, np.where(np.isin(S3[d], XFREE), 1.0, np.nan)))
 
         # regions of the main setting
         eta = fit["a"] + fit["b"] * x
@@ -508,9 +541,13 @@ def main():
                               "prior_mean": float(np.exp(m0)), "prior_sd": float(s0)})
         print(f"  {d} | features: {len(use)} tested, spread s {s0:.3f}, {picked.sum()} picked, "
               f"{int(np.nansum(q2 < 0.05))} confirmed held-out (q < 0.05), same direction {np.mean((beta2 * sign > 0)[picked]) if picked.any() else np.nan:.0%}", flush=True)
-        tag = "" if len(diseases) > 1 else f"_{d}"
+        tag = ("" if len(diseases) > 1 else f"_{d}") + ("" if own else f"_h{args.outcome_horizon}")
         for nm, rows_ in [("settings", set_rows), ("regions", reg_rows), ("region_features", rf_rows), ("features", feat_rows), ("calibration", cal_rows)]:
             pl.DataFrame(rows_, infer_schema_length=None).write_csv(od / f"{nm}{tag}.csv")
+    summary = summarise(pl.DataFrame(set_rows, infer_schema_length=None))
+    summary.write_csv(od / f"summary{tag}.csv")
+    with pl.Config(tbl_rows=30, tbl_cols=20, tbl_width_chars=220):
+        print(summary)
     print(f"written {od} ({time.time() - t0:.0f}s)")
 
 
