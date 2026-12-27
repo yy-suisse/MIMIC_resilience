@@ -391,6 +391,9 @@ def main():
                          "table (regions and features too); outputs get the suffix _fu")
     ap.add_argument("--extra-risk", nargs="*", default=[], choices=list(EXTRA_RISK),
                     help="extra risk factors for the risk model (suffix _x and the groups)")
+    ap.add_argument("--extra-cols", nargs="*", default=[], metavar="PREFIX",
+                    help="also the columns of cache/extra_alcohol.parquet with these prefixes (sev_, blab_), written by "
+                         "alcohol_region.py --build")
     ap.add_argument("--drop-notes", action="store_true",
                     help="drop the points whose notes already list the disease at or before T (cache/mentions.parquet, "
                          "written by af_before_landmark.py --extract); suffix _notes")
@@ -462,6 +465,11 @@ def main():
         extra = pl.read_parquet(fx).sort("point_id").select(cols)
         print("extra risk factors, share of points: " + ", ".join(f"{c} {extra[c].mean():.1%}" for c in cols), flush=True)
         X_all = pl.concat([X_all, extra.cast(pl.Float32)], how="horizontal")
+    if args.extra_cols:
+        extra = pl.read_parquet(od / "cache" / "extra_alcohol.parquet").sort("point_id")
+        extra = extra.select([c for c in extra.columns if c.startswith(tuple(args.extra_cols))])
+        print(f"extra columns: {extra.width}", flush=True)
+        X_all = pl.concat([X_all, extra.cast(pl.Float32)], how="horizontal")
     if args.drop_notes:
         men = pl.read_parquet(od / "cache" / "mentions.parquet", columns=["subject_id", "day", "disease", "tag"])
         for d in diseases:                            # the high-risk list stays the same, only smaller
@@ -482,7 +490,8 @@ def main():
     print(f"ready ({time.time() - t0:.0f}s)", flush=True)
 
     variant = (("" if own else f"_h{args.outcome_horizon}") + ("_fu" if args.same_follow_up else "")
-               + ("_x-" + "-".join(args.extra_risk) if args.extra_risk else "") + ("_notes" if args.drop_notes else ""))
+               + ("_x-" + "-".join(args.extra_risk) if args.extra_risk else "")
+               + ("_c-" + "-".join(c.strip("_") for c in args.extra_cols) if args.extra_cols else "") + ("_notes" if args.drop_notes else ""))
     set_rows, reg_rows, rf_rows, feat_rows, cal_rows = [], [], [], [], []
     for d in diseases:
         rng = np.random.default_rng(args.seed)
