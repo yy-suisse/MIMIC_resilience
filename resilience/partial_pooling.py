@@ -135,9 +135,10 @@ def null_lr(z, x, region, n_reg):
 
 def lr_pvalue(fit, z, x, region, n_reg, n_sim, rng):
     """P(LR at least as large | no region effect), by simulation of the outcomes from a + b x."""
+    from partial_pooling import null_lr as task     # by module name: joblib cannot pickle scipy's expit out of __main__
     p0 = expit(fit["fixed"][0] + fit["fixed"][1] * x)
     draws = [(rng.random(len(x)) < p0).astype(int) for _ in range(n_sim)]
-    sims = np.array(Parallel(n_jobs=-2)(delayed(null_lr)(d, x, region, n_reg) for d in draws))
+    sims = np.array(Parallel(n_jobs=-2)(delayed(task)(d, x, region, n_reg) for d in draws))
     return float((1 + (sims >= fit["lr"] - 1e-9).sum()) / (n_sim + 1))
 
 
@@ -231,8 +232,11 @@ def high_risk_features(res_dir, out, src, pts, ids):
             parts.append(t.select("subject_id", pl.col("days_since_birth").cast(pl.Int64).alias("day"),
                                   pl.col("label").cast(pl.String), pl.col("quantile_bin").cast(pl.String)))
     labs = lab_features(pl.concat(parts))
-    b = (who.join(labs, on="subject_id").filter(pl.col("day") <= pl.col("T")).sort("day")
-            .group_by("point_id", "label").agg(pl.col("level").last()).filter(pl.col("level") != "normal")
+    # label and level as Categorical: polars crashes (access violation) on this group_by with 56 million string rows
+    b = (who.join(labs, on="subject_id").filter(pl.col("day") <= pl.col("T"))
+            .with_columns(pl.col("label", "level").cast(pl.Categorical)).sort("day", maintain_order=True)
+            .group_by("point_id", "label").agg(pl.col("level").last())
+            .with_columns(pl.col("label", "level").cast(pl.String)).filter(pl.col("level") != "normal")
             .select("point_id", (pl.lit("lab ") + pl.col("label") + " " + pl.col("level")).alias("feature")))
     return pl.concat([a, b])
 
