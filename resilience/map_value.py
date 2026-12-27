@@ -58,14 +58,24 @@ def ridge(X, y, w, lam, start=None, n_iter=30):
     if start is None:
         b[-1] = logit(np.average(y, weights=w))
     pen = np.r_[np.full(k - 1, lam), 0.0]
+
+    def loss(b):
+        e = (X @ b.astype(np.float32)).astype(np.float64)
+        return (w * (np.logaddexp(0, e) - y * e)).sum() + 0.5 * (pen * b * b).sum()
+
+    f = loss(b)
     for _ in range(n_iter):
         p = expit(X @ b.astype(np.float32)).astype(np.float64)
         g = X.T @ (w * (y - p)).astype(np.float32) - pen * b
         H = ((X * (w * p * (1 - p)).astype(np.float32)[:, None]).T @ X).astype(np.float64)
         step = np.linalg.solve(H + np.diag(pen + 1e-6), g)
-        b += np.clip(step, -3, 3)
+        while (new := loss(b + step)) > f + 1e-7 * abs(f) and np.abs(step).max() >= 1e-4:      # overshoot: halve the step
+            step = step / 2
+        b, f = b + step, new
         if np.abs(step).max() < 1e-4:
             break
+    else:
+        print(f"  WARNING: ridge did not converge (penalty {lam:g}, last step {np.abs(step).max():.2g})", flush=True)
     return b
 
 
