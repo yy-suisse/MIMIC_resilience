@@ -37,6 +37,8 @@ Inputs: raw tables (resilience_config.yaml raw), <out>/events_parts (labs, ICU i
 <out>/episodes.parquet, <out>/resilience/points.parquet.
 Output: <out>/resilience/labels.parquet, one row per point, disease and horizon:
   point_id, disease, horizon, gap, status, y (1 / 0 / null), onset_day, n_tests, last_test_day
+and <out>/resilience/times.parquet, one row per point and disease, no horizon: point_id, disease, gap, T, onset, excl,
+death_day, last_visit (days since birth, null = never). Enough to derive y for any horizon (ppv_curve.py).
 
 Usage (PowerShell):
   cd C:\\Users\\yy\\Desktop\\codes_PhD\\jepa_mimic\\resilience
@@ -411,15 +413,19 @@ class DayIndex:
         return np.where(ok, self.k[np.maximum(i, 0)] - base, -1)
 
 
-def label_points(pts, ev, death_day, last_visit, horizon, gap):
-    """Status of every point for one disease, horizon and gap (see the module docstring)."""
+def event_times(pts, ev, death_day, last_visit):
+    """The days that decide the status of every point for one disease, whatever the horizon."""
     first = ev["onsets"].group_by("subject_id").agg(pl.col("day").min().alias("onset"))
     excl = ev["exclude"].group_by("subject_id").agg(pl.col("day").min().alias("excl"))
-    p = (pts.select("point_id", "subject_id", pl.col("T_day").cast(pl.Int32).alias("T"))
-            .join(first, on="subject_id", how="left").join(excl, on="subject_id", how="left")
-            .join(death_day, on="subject_id", how="left").join(last_visit, on="subject_id", how="left")
-            .with_columns(end=pl.col("T") + gap + horizon)
-            .sort("point_id"))
+    return (pts.select("point_id", "subject_id", pl.col("T_day").cast(pl.Int32).alias("T"))
+               .join(first, on="subject_id", how="left").join(excl, on="subject_id", how="left")
+               .join(death_day, on="subject_id", how="left").join(last_visit, on="subject_id", how="left")
+               .sort("point_id"))
+
+
+def label_points(times, ev, horizon, gap):
+    """Status of every point for one disease, horizon and gap (see the module docstring). times: event_times."""
+    p = times.with_columns(end=pl.col("T") + gap + horizon)
 
     # tests in (T, T + g + H]
     sid, lo, hi = p["subject_id"].to_numpy(), p["T"].to_numpy(), p["end"].to_numpy()
@@ -462,12 +468,16 @@ def main():
 
     print("reading the raw data ...", flush=True)
     src = load_sources(out, rcfg, diseases)
-    labels = []
+    labels, all_times = [], []
     for key in diseases:
         dcfg = rcfg["diseases"][key]
         ev = disease_events(src, key, dcfg, rcfg["thresholds"])
+        times = event_times(pts, ev, src["death_day"], src["last_visit"])
+        all_times.append(times.select("point_id", pl.lit(key).alias("disease"), pl.lit(dcfg["gap"], pl.Int32).alias("gap"),
+                                      *[pl.col(c).cast(pl.Int32) for c in
+                                        ("T", "onset", "excl", "death_day", "last_visit")]))
         for h in rcfg["horizons"]:
-            lab_ = label_points(pts, ev, src["death_day"], src["last_visit"], h, dcfg["gap"])
+            lab_ = label_points(times, ev, h, dcfg["gap"])
             labels.append(lab_.with_columns(disease=pl.lit(key), horizon=pl.lit(h, pl.Int32),
                                             gap=pl.lit(dcfg["gap"], pl.Int32)))
         print(f"{key}: {ev['onsets']['subject_id'].n_unique():,} patients ever with X  ({time.time() - t0:.0f}s)",
@@ -477,6 +487,7 @@ def main():
                  .select("point_id", "disease", "horizon", "gap", "status", "y", "onset_day", "n_tests", "last_test_day")
                  .sort("disease", "horizon", "point_id"))
     lab_all.write_parquet(res_dir / "labels.parquet")
+    pl.concat(all_times).write_parquet(res_dir / "times.parquet")
 
     # status counts: points and patients
     table = (lab_all.join(pts.select("point_id", "subject_id"), on="point_id")

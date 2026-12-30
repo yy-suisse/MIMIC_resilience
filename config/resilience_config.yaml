@@ -131,3 +131,12 @@ order_check:
 ppv_order:
   bins: 20                           # intervals of equal patient weight: 20 = 5 % each, the last one = top 5 %
   n_boot: 2000                       # patient bootstrap
+
+# ---- PPV curves (ppv_curve.py): PPV and recall in the top n % of r, for any horizon ----------------------------
+ppv_curve:
+  top_n: 20                          # n = 1 .. 20 %
+  step: 30                           # horizons every 30 days ...
+  max: 1095                          # ... up to 3 years
+  plot_horizons: [90, 180, 365, 730, 1095]   # one panel each (added to the grid)
+  n_boot: 200                        # patient bootstrap
+  min_positive: 100                  # a horizon with fewer positive patients in the split is left out (check)

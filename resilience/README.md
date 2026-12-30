@@ -8,11 +8,12 @@ Goal: find points that look like patients who get disease X, but who do not get 
 | --- | --- | --- | --- |
 | R1 | `build_points.py` | one point per admission or ED visit end | `points.parquet` |
 | R2 | `embed_points.py` | one vector per point and map | `embeddings\<name>\<map>.npy` |
-| R3 | `build_labels.py` | status of every point per disease and horizon | `labels.parquet`, `label_counts.csv` |
+| R3 | `build_labels.py` | status of every point per disease and horizon | `labels.parquet`, `label_counts.csv`, `times.parquet` |
 | R4 | `score.py` | neighbours, score r, gate, list | `scores\<name>\<map>\`, `scores\metrics_all.csv` |
 | R5 | `compare_maps.py` | neighbour and candidate overlap between maps | `scores\compare_maps.csv` |
 | R6 | `order_check.py` | risk order P > T > U around the anchors, centred maps | `order_check\<name>\<map>\`, `order_check\order_all.csv` |
 | R7 | `ppv_order.py` | does PPV rise with r, and is the top 5 % of r the densest interval? | `ppv_order\<name>\<map>\`, `ppv_order\ppv_order_all.csv` |
+| R8 | `ppv_curve.py` | PPV and recall in the top n % of r, n = 1–20, for any horizon H | `ppv_curve\<name>\<map>\` |
 
 R2 and R3 are independent: the vectors never see a label.
 
@@ -360,6 +361,34 @@ Question: a lift of 4.6 says the top 5 % of r holds more positives than average.
 
 Read Δ_top first: if only the two highest intervals are swapped, ρ is still 0.998. `not_separated` is not a failure of the map: intervals 19 and 20 are close in r, and a rare disease has few positives in each. Verdicts are per disease and horizon, not corrected over diseases.
 
+## R8 PPV in the top n %, for any horizon (`ppv_curve.py`, 2026-12-30)
+
+R7 asks if the map ranks the risk correctly. R8 gives the numbers to choose the list size n and the horizon H per disease, instead of 5 % and 365 days.
+
+**What depends on H: only the labels.** `build_labels.py` now also saves `times.parquet` (per point and disease: T, onset, exclusion, death, last visit). One label per H follows from it, and r for this H uses only the labels of this H.
+
+| | New H needs a new embedding? | New neighbour search? | New labels, r, PPV? |
+| --- | --- | --- | --- |
+| BERT, JEPA c, bag, demo, random | no | no | yes |
+| ŷ, query (Z reads H as L) | yes | yes | yes |
+
+ŷ and query maps are therefore evaluated at their own H only, and Z was trained on L ≤ 365 days.
+
+**Two PPVs**, because a patient who is dead or lost before T + g + H is not a known negative:
+
+```math
+\text{PPV}^{\text{known}}_n = \frac{\sum_{i \in \text{top } n} w_i\,\mathbb{1}[\text{positive}]}{\sum_{i \in \text{top } n} w_i\,\mathbb{1}[\text{positive or known negative}]}, \qquad
+\text{PPV}^{\text{all}}_n = \frac{\sum_{i \in \text{top } n} w_i\,\mathbb{1}[\text{positive}]}{\sum_{i \in \text{top } n} w_i}
+```
+
+- top n: the n % highest r; known: ranked among known outcomes (n = 5 is PPV_5 of R4); all: ranked among everybody at risk at T, as a hospital would do, since nobody knows at T who comes back
+- Known is too high when H is long: a positive counts even if the patient leaves after the onset, a negative only if the patient is still seen at T + g + H. All is too low as a risk: X after leaving is never seen. If patients leave independently of their risk, the true PPV is between the two.
+- Example: 1,000 people in the top 5 %, 120 get X, 280 seen X-free at the end, 600 lost: known = 120 / 400 = 0.30, all = 120 / 1,000 = 0.12.
+- `known_share` (share of the people at risk with a known outcome) falls as H grows. Do not compare PPV^known between horizons without it.
+- Recall = share of all positives that are in the top n %. PPV falls with n, recall rises: choose n on val, report test once.
+
+Default grid: H every 30 days up to 3 years, plus the horizons of the plots. A horizon with fewer than 100 positive patients is left out.
+
 ## Tests (synthetic data, 300 patients)
 
 - Points: the landmark token's day = T in D1, D2, D3; patient lengths match the master table.
@@ -370,6 +399,9 @@ Read Δ_top first: if only the two highest intervals are swapped, ρ is still 0.
 - Reference fold (2026-11-29): without a fold, metrics, scores and neighbours are identical to the earlier `score.py`; with fold 1 every neighbour is a train point of an odd patient p (never the own patient), neighbours = brute force on that half, π = the patient-weighted rate of that half; Z2 maps = Z2 run on each context alone (float16 rounding).
 
 - PPV order (2026-12-30, `test_ppv_order.py`): ties = the average of 3,000 random orders; ρ = scipy; the swapped case gives `other_is_denser`; run after `score.py`'s own functions, the top interval agrees with PPV_5. When the top and the next interval have the same true PPV (about 690 simulated data sets), `top_is_densest` came out in 2.9 % (target 2.5 %).
+
+- PPV curves (2026-12-30, `test_ppv_curve.py`): the label derived from `times.parquet` = the label of `build_labels.py` for 5 horizons and 2 gaps; PPV and recall = a direct count; with patients leaving at random the true PPV lies between the two PPVs; n = 5 agrees with PPV_5 of `score.py`; ŷ maps keep their own horizon.
+- Run time with random neighbours, 154,486 evaluated points, one CPU core: 0.6 s per disease and horizon (200 resamples), so about 4 minutes per map for 10 diseases × 39 horizons.
 
 ## Commands
 
@@ -456,6 +488,14 @@ PPV order (2026-12-30), after `score.py`; plots need `pip install matplotlib`:
 python ppv_order.py --embedding JEPA_D3_hist_z --map c_ctr
 python ppv_order.py --embedding JEPA_D3_hist_z --map c_ctr --split test          # once, at the end
 python test_ppv_order.py                                                         # synthetic tests, no MIMIC data
+```
+
+PPV curves (2026-12-30): run `build_labels.py` once more to write `times.parquet`, no new embedding:
+
+```
+python build_labels.py
+python ppv_curve.py --embedding JEPA_D3_hist_z --map c_ctr
+python test_ppv_curve.py                                                         # synthetic tests, no MIMIC data
 ```
 
 Options:
