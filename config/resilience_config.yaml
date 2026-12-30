@@ -126,3 +126,8 @@ order_check:
   min_group: 30                      # a group with fewer pool patients is left out of the pairs
   n_perm: 20                         # shuffles of the pool's group labels for the p-value of mean C
   anchor_block: 32                   # anchors ranked together on the device (pool sorted once per anchor)
+
+# ---- PPV order (ppv_order.py): is the top of r the interval with the highest PPV? -------------------------
+ppv_order:
+  bins: 20                           # intervals of equal patient weight: 20 = 5 % each, the last one = top 5 %
+  n_boot: 2000                       # patient bootstrap

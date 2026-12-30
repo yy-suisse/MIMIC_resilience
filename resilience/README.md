@@ -12,6 +12,7 @@ Goal: find points that look like patients who get disease X, but who do not get 
 | R4 | `score.py` | neighbours, score r, gate, list | `scores\<name>\<map>\`, `scores\metrics_all.csv` |
 | R5 | `compare_maps.py` | neighbour and candidate overlap between maps | `scores\compare_maps.csv` |
 | R6 | `order_check.py` | risk order P > T > U around the anchors, centred maps | `order_check\<name>\<map>\`, `order_check\order_all.csv` |
+| R7 | `ppv_order.py` | does PPV rise with r, and is the top 5 % of r the densest interval? | `ppv_order\<name>\<map>\`, `ppv_order\ppv_order_all.csv` |
 
 R2 and R3 are independent: the vectors never see a label.
 
@@ -334,6 +335,31 @@ Example: an anchor with m_P = 0.09, m_T = 0.30, m_U = 0.80 → C = 1. A surprise
 
 Read a map against `demo` and `bag`: tested patients have richer records, and rich records lie close to each other.
 
+## R7 PPV order: is the top of r the densest interval? (`ppv_order.py`, 2026-12-30)
+
+Question: a lift of 4.6 says the top 5 % of r holds more positives than average. Does another interval of r hold even more? Reads the saved scores of R4: no neighbour search, no GPU.
+
+- **Intervals**: the evaluated points ranked by r, cut in K = 20 intervals of equal patient weight. Interval 20 = the top 5 % of PPV_5. Points without a score get π, as in R4.
+- **Ties**: r is a share of about 100 neighbours, so many points have the same r. A tie that crosses a cut gives both sides the positive rate of the whole tie (the average over all random orders).
+
+```math
+\text{PPV}_k = \frac{\sum_{i \in I_k} w_i\, y_i}{\sum_{i \in I_k} w_i}, \qquad \rho = \text{corr}\big(\text{rank}(\bar r_k),\ \text{rank}(\text{PPV}_k)\big), \qquad \Delta_{\text{top}} = \text{PPV}_K - \max_{k < K} \text{PPV}_k
+```
+
+- I_k: interval k of r (1 = lowest); r̄_k: its mean r; w: patient weights; y: own label
+- ρ (Spearman, average ranks for ties): 1 = PPV always rises with r, 0 = no monotonic link
+- Δ_top > 0: the top interval is the densest
+
+**Lower bound of Δ_top**: the smallest, over the 19 other intervals, of the 2.5 % bootstrap bound of PPV_20 − PPV_k (2,000 resamples of patients, cuts made again each time). All 19 differences must be above 0, so no correction for multiple tests is needed.
+
+| Verdict | Condition |
+| --- | --- |
+| `top_is_densest` | lower bound of Δ_top > 0 |
+| `other_is_denser` | some interval is above the top, with bounds valid for the 19 intervals together |
+| `not_separated` | neither: the data cannot say |
+
+Read Δ_top first: if only the two highest intervals are swapped, ρ is still 0.998. `not_separated` is not a failure of the map: intervals 19 and 20 are close in r, and a rare disease has few positives in each. Verdicts are per disease and horizon, not corrected over diseases.
+
 ## Tests (synthetic data, 300 patients)
 
 - Points: the landmark token's day = T in D1, D2, D3; patient lengths match the master table.
@@ -342,6 +368,8 @@ Read a map against `demo` and `bag`: tested patients have richer records, and ri
 - Neighbours = brute-force search; r = a direct count; AUROC = scikit-learn; overlap = a brute-force count.
 - Centring and order check (2026-12-03, 900 synthetic patients, `make_synth_order.py`): `score.py` without `--center` = the earlier `score.py` (neighbours, scores, metrics identical); `--center` = the earlier `score.py` on vectors centred by hand on the train mean; demo map identical with and without. `order_check.py`: medians, C and enrichment = a plain numpy recomputation; a group with few patients drops its pairs; y_hat maps use their own horizon only; the random map gives mean C ≈ 0.5.
 - Reference fold (2026-11-29): without a fold, metrics, scores and neighbours are identical to the earlier `score.py`; with fold 1 every neighbour is a train point of an odd patient p (never the own patient), neighbours = brute force on that half, π = the patient-weighted rate of that half; Z2 maps = Z2 run on each context alone (float16 rounding).
+
+- PPV order (2026-12-30, `test_ppv_order.py`): ties = the average of 3,000 random orders; ρ = scipy; the swapped case gives `other_is_denser`; run after `score.py`'s own functions, the top interval agrees with PPV_5. When the top and the next interval have the same true PPV (about 690 simulated data sets), `top_is_densest` came out in 2.9 % (target 2.5 %).
 
 ## Commands
 
@@ -420,6 +448,14 @@ python score.py --embedding JEPA_D3_hist_z BERT_D3 bag demo random --center     
 python compare_maps.py --pairs JEPA_D3_hist_z/c:JEPA_D3_hist_z/c_ctr
 python order_check.py --embedding JEPA_D3_hist_z BERT_D3 bag demo random         # always centred; anchors from val
 python order_check.py --collect                                                   # only rebuild order_all.csv
+```
+
+PPV order (2026-12-30), after `score.py`; plots need `pip install matplotlib`:
+
+```
+python ppv_order.py --embedding JEPA_D3_hist_z --map c_ctr
+python ppv_order.py --embedding JEPA_D3_hist_z --map c_ctr --split test          # once, at the end
+python test_ppv_order.py                                                         # synthetic tests, no MIMIC data
 ```
 
 Options:
